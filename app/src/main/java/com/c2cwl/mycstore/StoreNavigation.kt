@@ -98,7 +98,7 @@ internal fun StoreStatus(label: String, danger: Boolean) {
 }
 
 @Composable
-internal fun StoreTransferIcon(fraction: Float, verified: Boolean) {
+internal fun StoreTransferIcon(progress: () -> Float, verified: Boolean) {
     val p = colors.current
     Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
@@ -107,6 +107,7 @@ internal fun StoreTransferIcon(fraction: Float, verified: Boolean) {
             val topLeft = Offset(inset, inset)
             val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
             drawArc(p.track, -90f, 360f, false, topLeft, bounds, style = stroke)
+            val fraction = progress()
             if (fraction > 0) drawArc(p.accent, -90f, 360f * fraction.coerceIn(0f, 1f), false, topLeft, bounds, style = stroke)
         }
         StoreIcon(if (verified) 5 else 4, p.accent, Modifier.size(21.dp))
