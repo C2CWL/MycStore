@@ -29,6 +29,7 @@ dependencies {
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("com.google.mlkit:translate:17.0.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2")
+    testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation("org.json:json:20250517")
     implementation("androidx.core:core:1.19.0")
     testImplementation("junit:junit:4.13.2")

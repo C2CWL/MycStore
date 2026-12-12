@@ -81,7 +81,7 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
     }
     fun cancel(task: Transfer) = action { discard(app, task) }
     fun retry(task: Transfer) = action {
-        if (dao.retry(task.id, now()) > 0) start(app, task.id)
+        if (dao.retry(task.id, now())) start(app, task.id) else message.value = "busy"
     }
 
     private suspend fun enqueue(source: Source, release: Release, asset: Asset): Boolean {
@@ -101,6 +101,9 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
             val release = source.latest() ?: continue
             if (source.pkg.isEmpty() || source.error.isNotEmpty()) continue
             val file = release.files.singleOrNull { variant(it.name, release.tag) == source.variant } ?: continue
+            val local = installed(app, source.pkg)
+            if (local != null && local.signer != source.signer) continue
+            if (!needsDownload(source, release.tag, file, local)) continue
             if (enqueue(source, release, file)) count++
         }
         message.value = if (count > 0) "queued" else "none"
@@ -117,6 +120,7 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
                 if (dao.task(task.id) == null) throw Problem("invalid")
                 if (activity == null) {
                     if (dao.bind(source.key, info.pkg, info.signer, variant(task.asset().name, task.tag)) == 0) throw Problem("package")
+                    dao.verified(source.key, task.file, task.tag, task.code)
                     message.value = "saved"
                 } else {
                     if (source.pkg.isEmpty()) throw Problem("package")

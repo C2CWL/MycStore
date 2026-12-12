@@ -29,6 +29,12 @@ fun variant(name: String, tag: String): String {
 
 data class Identity(val pkg: String, val code: Long, val signer: String, val name: String = "")
 
+fun needsDownload(source: Source, tag: String, file: Asset, local: Identity?): Boolean {
+    if (source.verifiedTag != tag || source.verifiedAsset.isEmpty() || local == null) return true
+    val checked = asset(JSONObject(source.verifiedAsset))
+    return checked != file || local.code < source.verifiedCode
+}
+
 fun checkIdentity(source: Source, tag: String, file: Asset, apk: Identity, installed: Identity?): String {
     if (source.key.startsWith("F-Droid|") && (source.key.address() != apk.pkg || tag != apk.code.toString())) throw Problem("package")
     if (source.pkg.isNotEmpty()) {
@@ -82,23 +88,25 @@ suspend fun download(context: Context, task: Transfer, progress: suspend (Int) -
     if (asset.size !in 0..MAX_BYTES) throw Problem("size")
     val github = task.source.startsWith("GitHub|")
     val address = if (github) "https://api.github.com/repos/${task.source.address()}/releases/assets/${asset.id}" else asset.url
-    val previous = if (validator.exists()) validator.readText() else ""
-    var offset = resumeOffset(file.length(), asset.size, asset.digest, previous)
+    val metadata = if (validator.exists()) validator.readLines() else emptyList()
+    val previous = metadata.getOrNull(1).orEmpty()
+    val expected = asset.size.takeIf { it > 0 } ?: metadata.firstOrNull()?.toLongOrNull() ?: 0L
+    var offset = resumeOffset(file.length(), expected, asset.digest, previous)
     repeat(2) {
         val conn = Network(context).open(address, github, true, offset, if (offset > 0) previous else "")
         try {
             val etag = conn.getHeaderField("ETag").orEmpty().takeIf { strong(it) }.orEmpty()
-            val append = canAppend(conn.responseCode, offset, asset.size, conn.getHeaderField("Content-Range"), previous, etag)
+            val append = canAppend(conn.responseCode, offset, expected, conn.getHeaderField("Content-Range"), previous, etag)
             if (!append && conn.responseCode != 200) {
                 offset = 0
                 return@repeat
             }
             if (!append) offset = 0
-            val size = if (asset.size > 0) asset.size else conn.contentLengthLong
+            val size = if (append) expected else if (asset.size > 0) asset.size else conn.contentLengthLong
             if (size !in 1..MAX_BYTES) throw Problem("size")
             if (file.parentFile!!.usableSpace < size - offset) throw Problem("space")
             FileOutputStream(file, append).use { output ->
-                validator.writeText(etag)
+                validator.writeText("$size\n$etag")
                 conn.inputStream.use { input -> stream(input, output, offset, size, progress) }
             }
             if (!file.renameTo(target)) throw IOException()

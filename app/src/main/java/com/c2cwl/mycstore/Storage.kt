@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 import java.util.UUID
 
@@ -25,7 +27,10 @@ data class Source(
     val ignored: String = "",
     val pkg: String = "",
     val signer: String = "",
-    val variant: String = ""
+    val variant: String = "",
+    @ColumnInfo(defaultValue = "''") val verifiedAsset: String = "",
+    @ColumnInfo(defaultValue = "''") val verifiedTag: String = "",
+    @ColumnInfo(defaultValue = "-1") val verifiedCode: Long = -1
 )
 
 @Entity(primaryKeys = ["source", "tag"])
@@ -56,6 +61,8 @@ abstract class Records {
     abstract suspend fun updateRelease(key: String, json: String, time: Long): Int
     @Query("UPDATE Source SET pkg=:pkg, signer=:signer, variant=:variant WHERE `key`=:key AND (pkg='' OR (pkg=:pkg AND signer=:signer AND variant=:variant))")
     abstract suspend fun bind(key: String, pkg: String, signer: String, variant: String): Int
+    @Query("UPDATE Source SET verifiedAsset=:file, verifiedTag=:tag, verifiedCode=:code WHERE `key`=:key")
+    abstract suspend fun verified(key: String, file: String, tag: String, code: Long)
     @Query("DELETE FROM Source WHERE `key`=:key") abstract suspend fun remove(key: String)
     @Query("DELETE FROM Revision WHERE source=:key") abstract suspend fun clearHistory(key: String)
     @Query("SELECT * FROM Revision WHERE source=:key ORDER BY seen DESC LIMIT 10")
@@ -73,12 +80,12 @@ abstract class Records {
     @Query("SELECT * FROM Transfer") abstract suspend fun tasks(): List<Transfer>
     @Query("SELECT * FROM Transfer WHERE id=:id") abstract suspend fun task(id: String): Transfer?
     @Insert abstract suspend fun insert(task: Transfer)
-    @Query("SELECT count(*) FROM Transfer WHERE source=:key AND state IN ('queued','running','retry','ready')")
-    abstract suspend fun busy(key: String): Int
+    @Query("SELECT count(*) FROM Transfer WHERE source=:key AND (state IN ('queued','running','retry') OR (state='ready' AND tag=:tag))")
+    abstract suspend fun busy(key: String, tag: String): Int
     @Transaction
     open suspend fun enqueue(task: Transfer): Boolean {
         val current = source(task.source) ?: return false
-        if (busy(task.source) > 0 || current.ignored == task.tag || current.latest()?.tag != task.tag) return false
+        if (busy(task.source, task.tag) > 0 || current.ignored == task.tag || current.latest()?.tag != task.tag) return false
         insert(task)
         return true
     }
@@ -87,18 +94,32 @@ abstract class Records {
     @Query("UPDATE Transfer SET state='ready', percent=100, error='', pkg=:pkg, version=:version, code=:code, signer=:signer, sha=:sha, changed=:time WHERE id=:id AND state='running'")
     abstract suspend fun finish(id: String, pkg: String, version: String, code: Long, signer: String, sha: String, time: Long): Int
     @Query("DELETE FROM Transfer WHERE id=:id") abstract suspend fun deleteTask(id: String)
+    @Transaction
+    open suspend fun retry(id: String, time: Long): Boolean {
+        val row = task(id) ?: return false
+        val current = source(row.source) ?: return false
+        if (current.ignored == row.tag || busy(row.source, row.tag) > 0) return false
+        return requeue(id, time) > 0
+    }
     @Query("UPDATE Transfer SET state='queued', error='', changed=:time WHERE id=:id AND state='failed'")
-    abstract suspend fun retry(id: String, time: Long): Int
+    abstract suspend fun requeue(id: String, time: Long): Int
 }
 
-@Database(entities = [Source::class, Revision::class, Transfer::class], version = 1, exportSchema = false)
+@Database(entities = [Source::class, Revision::class, Transfer::class], version = 2, exportSchema = false)
 abstract class LibraryDb : RoomDatabase() {
     abstract fun records(): Records
     companion object {
+        val upgrade = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE Source ADD COLUMN verifiedAsset TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE Source ADD COLUMN verifiedTag TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE Source ADD COLUMN verifiedCode INTEGER NOT NULL DEFAULT -1")
+            }
+        }
         @Volatile private var db: LibraryDb? = null
         fun open(context: Context): LibraryDb = db ?: synchronized(this) {
             db ?: Room.databaseBuilder(context.applicationContext, LibraryDb::class.java, "library.db")
-                .build().also { db = it }
+                .addMigrations(upgrade).build().also { db = it }
         }
     }
 }

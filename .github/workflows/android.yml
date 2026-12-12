@@ -40,6 +40,14 @@ jobs:
       - name: Build and check JNI packaging
         run: |
           ./gradlew :app:testDebugUnitTest :app:assembleDebug
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          reports = glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml")
+          assert reports, "Missing test results"
+          for report in reports:
+              suite = ET.parse(report).getroot()
+              print(suite.get("name"), suite.get("tests"), "tests; skipped:", suite.get("skipped"))
+          PY
           for abi in arm64-v8a armeabi-v7a x86_64; do
             unzip -t app/build/outputs/apk/debug/app-debug.apk "lib/$abi/libmycstore.so"
           done

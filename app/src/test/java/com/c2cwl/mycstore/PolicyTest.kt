@@ -44,6 +44,13 @@ class PolicyTest {
         runBlocking { stream("cd".byteInputStream(), output, 2, 4) {} }
         assertEquals("abcd", output.toString())
     }
+    @Test fun batchRespectsVerifiedIdentity() {
+        val known = source.copy(verifiedTag = "2", verifiedAsset = file.json().toString(), verifiedCode = 7)
+        assertFalse(needsDownload(known, "2", file, info))
+        assertTrue(needsDownload(known, "3", file, info))
+        assertTrue(needsDownload(known, "2", file.copy(id = 4), info))
+        assertTrue(needsDownload(known, "2", file, info.copy(code = 5)))
+    }
     @Test fun networkRetry() {
         assertTrue(retryable(UnknownHostException(), 0))
         assertFalse(retryable(UnknownHostException(), 5))

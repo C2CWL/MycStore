@@ -122,6 +122,7 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
             val (info, sha) = inspect(ctx, task, source)
             if (dao.finish(id, info.pkg, info.name, info.code, info.signer, sha, now()) > 0) {
                 dao.inspected(task.source, task.tag, info.code, info.pkg)
+                if (source.pkg.isNotEmpty()) dao.verified(task.source, task.file, task.tag, info.code)
                 notice(ctx, id, "✓ ${info.pkg} · ${info.name}")
             } else task.cleanup(ctx)
             Result.success()

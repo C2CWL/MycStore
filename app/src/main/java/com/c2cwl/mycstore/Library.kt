@@ -1,6 +1,5 @@
 package com.c2cwl.mycstore
 
-import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -33,12 +32,17 @@ fun date(time: Long): String = DateFormat.getDateTimeInstance(DateFormat.SHORT, 
 fun Library(model: StoreModel, shortcut: String?) {
     val prefs by model.prefs.collectAsStateWithLifecycle(emptyPreferences())
     val sources by model.sources.collectAsStateWithLifecycle(emptyList())
+    val hints = remember(sources) { sources.filter { source ->
+        source.error.isNotEmpty() || source.latest()?.let { candidate(source, it) } == true
+    } }
     val tasks by model.tasks.collectAsStateWithLifecycle(emptyList())
     val message by model.message.collectAsStateWithLifecycle()
     val dark = when (prefs[theme]) { 1 -> false; 2 -> true; else -> isSystemInDarkTheme() }
     val zh = when (prefs[language]) { 1 -> true; 2 -> false; else -> LocalConfiguration.current.locales[0].language == "zh" }
     val p = remember(dark, zh) { Palette(dark, zh) }
     val labels = if (zh) listOf("首页", "发现", "应用", "设置") else listOf("Home", "Discover", "Apps", "Settings")
+    var search by rememberSaveable { mutableStateOf("") }
+    var expanded by rememberSaveable { mutableStateOf("") }
     var tab by rememberSaveable { mutableIntStateOf(when (shortcut) {
         "com.c2cwl.mycstore.DISCOVER" -> 1
         "com.c2cwl.mycstore.APPS" -> 2
@@ -78,30 +82,37 @@ fun Library(model: StoreModel, shortcut: String?) {
                                 if (source != null) TaskCard(model, task, source, prefs[shizuku] == true)
                             }
                             if (tasks.isEmpty()) item { Hint(p.t("暂无任务。在应用页展开订阅，选择 APK。", "No tasks. Expand a subscription in Apps to choose an APK.")) }
-                            items(sources.filter { it.error.isNotEmpty() || it.latest()?.let { r -> candidate(it, r) } == true }, key = { it.key }) {
+                            items(hints, key = { it.key }) {
                                 Card {
                                     TextLine(it.key.address(), bold = true)
                                     if (it.error.isNotEmpty()) TextLine(p.label(it.error), color = p.danger)
                                     else Hint(p.t("发布线索", "Release hint") + " · ${it.latest()?.tag}")
-                                    Button(labels[2]) { tab = 2 }
+                                    Button(labels[2]) { expanded = it.key; search = it.key.address(); tab = 2 }
                                 }
                             }
                         }
-                        1 -> item { Discover(model, sources) { tab = 2 } }
-                        2 -> item { Apps(model, sources) { tab = 0 } }
+                        1 -> item { Discover(model, sources) { expanded = it; search = it.address(); tab = 2 } }
+                        2 -> {
+                            item { Field(p.t("搜索来源或包名", "Search sources or packages"), search) { search = it } }
+                            val rows = sources.filter { it.key.contains(search, true) || it.pkg.contains(search, true) }
+                            if (rows.isEmpty()) item { Hint(p.t("暂无匹配，去发现页添加来源。", "No matches. Add a source in Discover.")) }
+                            items(rows, key = { it.key }) { row ->
+                                Subscription(model, row, expanded == row.key, { expanded = it }) { tab = 0 }
+                            }
+                        }
                         3 -> item { SettingsPage(model, prefs) }
                     }
                 }
             }
             Row(Modifier.fillMaxWidth().background(p.surface).padding(6.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                labels.forEachIndexed { i, label -> Button(label, Modifier.weight(1f), active = tab == i) { tab = i } }
+                labels.forEachIndexed { i, label -> Button(label, Modifier.weight(1f), active = tab == i) { if (i == 2) search = ""; tab = i } }
             }
         }
     }
 }
 
 @Composable
-private fun Discover(model: StoreModel, sources: List<Source>, apps: () -> Unit) {
+private fun Discover(model: StoreModel, sources: List<Source>, apps: (String) -> Unit) {
     val p = colors.current
     var kind by rememberSaveable { mutableStateOf("GitHub") }
     var input by rememberSaveable { mutableStateOf("") }
@@ -138,7 +149,7 @@ private fun Discover(model: StoreModel, sources: List<Source>, apps: () -> Unit)
             Details(release)
             release.files.forEach { Hint(it.name) }
             Button(if (sources.any { it.key == key }) p.t("刷新订阅", "Refresh subscription") else p.t("订阅并选择安装包", "Subscribe & choose APK")) {
-                model.subscribe(key, release); apps()
+                model.subscribe(key, release); apps(key)
             }
         } }
     }
@@ -168,52 +179,42 @@ private fun Details(release: Release) {
 }
 
 @Composable
-private fun Apps(model: StoreModel, sources: List<Source>, home: () -> Unit) {
+private fun Subscription(model: StoreModel, source: Source, open: Boolean, select: (String) -> Unit, home: () -> Unit) {
     val p = colors.current
-    var text by rememberSaveable { mutableStateOf("") }
-    var selected by rememberSaveable { mutableStateOf("") }
-    val filtered = sources.filter { it.key.contains(text, true) || it.pkg.contains(text, true) }
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Field(p.t("搜索来源或包名", "Search sources or packages"), text) { text = it }
-        if (filtered.isEmpty()) Hint(p.t("暂无匹配，去发现页添加来源。", "No matches. Add a source in Discover."))
-        filtered.forEach { source -> key(source.key) {
-            Card {
-                val release = remember(source.release) { source.latest() }
-                TextLine(source.key.address(), 18, bold = true)
-                Hint(source.key.substringBefore('|') + (if (source.key.contains("|1|")) " +β" else "") + " · " + (release?.tag ?: "—"))
-                if (source.pkg.isNotEmpty()) Hint(source.pkg + " · " + source.variant)
-                if (source.error.isNotEmpty()) TextLine(p.label(source.error), color = p.danger)
-                if (source.checked > 0) Hint(date(source.checked))
-                val open = selected == source.key
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(if (open) p.t("收起", "Close") else p.t("详情与下载", "Details & APKs")) { selected = if (open) "" else source.key }
-                    Button(p.t("检查", "Check")) { model.check(listOf(source)) }
+    Card {
+        val release = remember(source.release) { source.latest() }
+        TextLine(source.key.address(), 18, bold = true)
+        Hint(source.key.substringBefore('|') + (if (source.key.contains("|1|")) " +β" else "") + " · " + (release?.tag ?: "—"))
+        if (source.pkg.isNotEmpty()) Hint(source.pkg + " · " + source.variant)
+        if (source.error.isNotEmpty()) TextLine(p.label(source.error), color = p.danger)
+        if (source.checked > 0) Hint(date(source.checked))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(if (open) p.t("收起", "Close") else p.t("详情与下载", "Details & APKs")) { select(if (open) "" else source.key) }
+            Button(p.t("检查", "Check")) { model.check(listOf(source)) }
+        }
+        if (open) {
+            if (source.signer.isNotEmpty()) Hint(p.t("信任的签名", "Trusted signer") + " · SHA-256\n${source.signer}")
+            if (release != null) {
+                Details(release)
+                val ignored = source.ignored == release.tag
+                Button(if (ignored) p.t("取消忽略", "Unignore") else p.t("忽略此版本", "Ignore release")) {
+                    model.ignore(source, if (ignored) "" else release.tag)
                 }
-                if (open) {
-                    if (source.signer.isNotEmpty()) Hint(p.t("信任的签名", "Trusted signer") + " · SHA-256\n${source.signer}")
-                    if (release != null) {
-                        Details(release)
-                        val ignored = source.ignored == release.tag
-                        Button(if (ignored) p.t("取消忽略", "Unignore") else p.t("忽略此版本", "Ignore release")) {
-                            model.ignore(source, if (ignored) "" else release.tag)
+                if (!ignored) for (file in release.files) {
+                    if (source.pkg.isEmpty() || source.variant == variant(file.name, release.tag)) {
+                        Button("↓ ${file.name}" + if (file.size > 0) " · ${file.size / 1024} KiB" else "") {
+                            model.queue(source, release, file); home()
                         }
-                        if (!ignored) for (file in release.files) {
-                            if (source.pkg.isEmpty() || source.variant == variant(file.name, release.tag)) {
-                                Button("↓ ${file.name}" + if (file.size > 0) " · ${file.size / 1024} KiB" else "") {
-                                    model.queue(source, release, file); home()
-                                }
-                            } else Hint("${file.name} · " + p.t("变体不匹配", "Variant mismatch"))
-                        }
-                    }
-                    val history by remember(source.key) { model.dao.history(source.key) }.collectAsStateWithLifecycle(emptyList())
-                    if (history.isNotEmpty()) Hint(p.t("近期版本", "Recent versions") + "\n" + history.joinToString("\n") { "${it.tag} · ${it.pkg} ${it.code ?: "—"}" })
-                    var confirm by remember { mutableStateOf(false) }
-                    Button(if (confirm) p.t("确认移除订阅、任务和信任记录", "Confirm removal of source, tasks & trust") else p.t("移除订阅", "Remove subscription"), danger = true) {
-                        if (confirm) model.remove(source) else confirm = true
-                    }
+                    } else Hint("${file.name} · " + p.t("变体不匹配", "Variant mismatch"))
                 }
             }
-        } }
+            val history by remember(source.key) { model.dao.history(source.key) }.collectAsStateWithLifecycle(emptyList())
+            if (history.isNotEmpty()) Hint(p.t("近期版本", "Recent versions") + "\n" + history.joinToString("\n") { "${it.tag} · ${it.pkg} ${it.code ?: "—"}" })
+            var confirm by remember { mutableStateOf(false) }
+            Button(if (confirm) p.t("确认移除订阅、任务和信任记录", "Confirm removal of source, tasks & trust") else p.t("移除订阅", "Remove subscription"), danger = true) {
+                if (confirm) model.remove(source) else confirm = true
+            }
+        }
     }
 }
 

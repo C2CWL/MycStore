@@ -101,6 +101,17 @@ mod tests {
         assert_eq!(rank("APP-X86.APK", &["x86"]), Some(0));
     }
     #[test]
+    fn external_adapter_can_defer_size_to_http() {
+        let input = json!({"tag_name":"v1","assets":[
+            {"id":1, "name":"client.apk", "size":0, "url":"https://example.org/app.apk"},
+            {"id":2, "name":"missing.apk", "size":0}
+        ]});
+        let output = select(&input.to_string(), "arm64-v8a").unwrap();
+        let data: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(data["files"].as_array().unwrap().len(), 1);
+        assert_eq!(data["files"][0]["id"], 1);
+    }
+    #[test]
     fn malformed_data_is_not_an_empty_release() {
         assert!(select("{}", "arm64-v8a").is_none());
         assert!(select("not json", "arm64-v8a").is_none());
