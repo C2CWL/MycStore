@@ -1,0 +1,139 @@
+package com.c2cwl.mycstore
+
+import android.Manifest
+import android.app.*
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.work.*
+import kotlinx.coroutines.*
+import java.io.File
+import java.util.concurrent.TimeUnit
+
+private val online get() = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+private fun Context.manager() = WorkManager.getInstance(this)
+private fun workName(key: String) = "check-${key.toByteArray().let { java.util.UUID.nameUUIDFromBytes(it) }}"
+
+fun schedule(context: Context, on: Boolean) {
+    if (!on) { context.manager().cancelUniqueWork("periodic"); return }
+    val request = PeriodicWorkRequestBuilder<Sweep>(12, TimeUnit.HOURS).setConstraints(online).build()
+    context.manager().enqueueUniquePeriodicWork("periodic", ExistingPeriodicWorkPolicy.KEEP, request)
+}
+
+fun checkLater(context: Context, key: String) {
+    val request = OneTimeWorkRequestBuilder<Check>().setConstraints(online)
+        .setInputData(workDataOf("key" to key))
+        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 3, TimeUnit.MINUTES).build()
+    context.manager().enqueueUniqueWork(workName(key), ExistingWorkPolicy.KEEP, request)
+}
+
+fun start(context: Context, id: String) {
+    val request = OneTimeWorkRequestBuilder<Fetch>().setConstraints(online)
+        .setInputData(workDataOf("id" to id))
+        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 2, TimeUnit.MINUTES).build()
+    context.manager().enqueueUniqueWork(id, ExistingWorkPolicy.KEEP, request)
+}
+
+suspend fun discard(context: Context, task: Transfer) {
+    context.records().deleteTask(task.id)
+    context.manager().cancelUniqueWork(task.id)
+    task.cleanup(context)
+}
+
+suspend fun maintain(context: Context) {
+    val dao = context.records()
+    val tasks = dao.tasks()
+    val ids = tasks.map { it.id }.toSet()
+    val cutoff = now() - TimeUnit.DAYS.toMillis(7)
+    for (task in tasks) {
+        if (task.state in listOf("ready", "failed")) {
+            if (task.changed < cutoff) discard(context, task)
+        } else start(context, task.id)
+    }
+    for (dir in listOf("verified", "pending")) {
+        File(context.filesDir, dir).listFiles()?.filter {
+            it.nameWithoutExtension !in ids && it.lastModified() < cutoff
+        }?.forEach { it.delete() }
+    }
+    context.cacheDir.listFiles()?.filter { it.name.startsWith("download") && it.extension == "part" }?.forEach { it.delete() }
+    File(context.cacheDir, "verified").listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
+}
+
+private fun notice(context: Context, id: String, text: String) {
+    if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+    val manager = context.getSystemService(NotificationManager::class.java) ?: return
+    val channel = "releases"
+    manager.createNotificationChannel(NotificationChannel(channel, "MycStore", NotificationManager.IMPORTANCE_DEFAULT))
+    val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+    val notification = Notification.Builder(context, channel).setSmallIcon(android.R.drawable.stat_sys_download_done)
+        .setContentTitle("MycStore").setContentText(text).setContentIntent(open).setAutoCancel(true)
+        .setVisibility(Notification.VISIBILITY_PRIVATE).build()
+    runCatching { manager.notify(id.hashCode(), notification) }
+}
+
+class Sweep(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        maintain(applicationContext)
+        for (source in applicationContext.records().sources()) checkLater(applicationContext, source.key)
+        Result.success()
+    }
+}
+
+fun candidate(source: Source, release: Release) = release.tag != source.ignored && release.files.isNotEmpty()
+
+class Check(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        val key = inputData.getString("key") ?: return@withContext Result.failure()
+        val dao = applicationContext.records()
+        val before = dao.source(key) ?: return@withContext Result.success()
+        try {
+            val release = Catalog.latest(applicationContext, key)
+            dao.save(key, release)
+            val current = dao.source(key)
+            if (current != null && release.tag != before.latest()?.tag && candidate(current, release)) {
+                notice(applicationContext, key, "${key.address()} · ${release.tag}")
+            }
+            Result.success()
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            dao.error(key, e.reason())
+            if (retryable(e, runAttemptCount)) Result.retry() else Result.failure()
+        }
+    }
+}
+
+class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        val id = inputData.getString("id") ?: return@withContext Result.failure()
+        val ctx = applicationContext
+        val dao = ctx.records()
+        val task = dao.task(id) ?: return@withContext Result.success()
+        var percent = task.percent
+        suspend fun update(state: String, error: String = "") = dao.progress(id, state, percent, error, now()) > 0
+        if (!update("running")) return@withContext Result.success()
+        try {
+            download(ctx, task) {
+                percent = it
+                if (!update("running")) throw CancellationException()
+            }
+            val source = dao.source(task.source) ?: throw Problem("package")
+            if (source.ignored == task.tag) throw Problem("ignored")
+            val (info, sha) = inspect(ctx, task, source)
+            if (dao.finish(id, info.pkg, info.name, info.code, info.signer, sha, now()) > 0) {
+                dao.inspected(task.source, task.tag, info.code, info.pkg)
+                if (source.pkg.isNotEmpty()) dao.verified(task.source, task.file, task.tag, info.code)
+                notice(ctx, id, "✓ ${info.pkg} · ${info.name}")
+            } else task.cleanup(ctx)
+            Result.success()
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            val retry = retryable(e, runAttemptCount)
+            if (e is Problem) task.cleanup(ctx)
+            update(if (retry) "retry" else "failed", e.reason())
+            if (retry) Result.retry() else Result.failure()
+        } finally {
+            withContext(NonCancellable) { if (dao.task(id) == null) task.cleanup(ctx) }
+        }
+    }
+}

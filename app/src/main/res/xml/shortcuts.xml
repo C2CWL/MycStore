@@ -1,0 +1,8 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="discover" android:shortcutShortLabel="@string/discover" android:icon="@mipmap/ic_launcher">
+        <intent android:action="com.c2cwl.mycstore.DISCOVER" android:targetPackage="com.c2cwl.mycstore" android:targetClass="com.c2cwl.mycstore.MainActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="apps" android:shortcutShortLabel="@string/apps" android:icon="@mipmap/ic_launcher">
+        <intent android:action="com.c2cwl.mycstore.APPS" android:targetPackage="com.c2cwl.mycstore" android:targetClass="com.c2cwl.mycstore.MainActivity" />
+    </shortcut>
+</shortcuts>

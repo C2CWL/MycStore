@@ -1,0 +1,5 @@
+<resources>
+    <color name="brand">#1759C7</color>
+    <string name="discover">Discover</string>
+    <string name="apps">My apps</string>
+</resources>
