@@ -14,7 +14,7 @@ android {
         versionCode = 1
         versionName = "0.1.0-alpha.1"
     }
-    buildFeatures { compose = true; aidl = true }
+    buildFeatures { compose = true; aidl = true; buildConfig = true }
 }
 
 dependencies {

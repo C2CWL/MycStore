@@ -1,6 +1,6 @@
 # MycStore
 
-个人 Android 应用管理器。Android 8.0+ · `com.c2cwl.mycstore` · `0.1.0-alpha.1`。Kotlin、Compose Foundation 自绘界面、Room、DataStore、WorkManager；Rust 通过 JNI 处理发布数据和 ABI 排序。无 Material 3 依赖。
+个人 Android 应用管理器。Android 8.0+ · `com.c2cwl.mycstore` · 版本由 `app/build.gradle.kts` 管理。Kotlin、Compose Foundation 自绘界面、Room、DataStore、WorkManager；Rust 通过 JNI 处理发布数据和 ABI 排序。无 Material 3 依赖。
 
 ## 使用
 
@@ -30,6 +30,10 @@ GitHub 令牌和 WebDAV 配置使用 Android Keystore AES-GCM 加密，关闭系
 
 ## 验证
 
-`.github/workflows/android.yml` 在 GitHub Actions 执行 Rust 测试、NDK 三架构交叉构建、JVM / Robolectric 测试、Debug 打包以及 arm64-v8a、armeabi-v7a、x86_64 的 JNI 文件检查。Debug 产物不是正式发布。真机验收应覆盖拒绝安装、包可见性、离线及杀进程恢复、私有源限额、WebDAV、Shizuku、相机授权、模型下载和 TalkBack。
+`.github/workflows/android.yml` 在 GitHub Actions 执行 Rust 测试、NDK 三架构交叉构建、JVM / Robolectric 测试、Debug / 未签名 Release 打包以及 arm64-v8a、armeabi-v7a、x86_64 的 JNI 文件检查。Debug 产物不是正式发布。真机验收应覆盖拒绝安装、包可见性、离线及杀进程恢复、私有源限额、WebDAV、Shizuku、相机授权、模型下载和 TalkBack。
+
+## 发布约定
+
+PR 的 `Android / build` 检查测试、两种 APK 的 JNI 打包和 Release 包名、对齐及未签名状态。只有合并后的 `main` push 才上传 `mycstore-unsigned`，内容为一个三架构 `app-release-unsigned.apk`。CI 不持有签名凭据，不创建标签或 GitHub Release。外部统一发版脚本按合并 SHA 取包，单独授权后签名与发布 `MycStore-v<versionName>.apk` 和 `SHA256SUMS`。`X.Y.Z-alpha.N`、`-beta.N`、`-rc.N` 为预发布，转稳定版需明确指定 `X.Y.Z`。
 
 项目代码 © 2026 C2CWL，按 [AGPL-3.0-only](LICENSE) 授权。Gradle Wrapper 等第三方组件保留各自许可。

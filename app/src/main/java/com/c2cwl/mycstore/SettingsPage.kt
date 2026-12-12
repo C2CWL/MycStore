@@ -78,6 +78,6 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
                 Button(p.t("取消", "Cancel")) { model.pending.value = null }
             }
         }
-        Hint("MycStore · 0.1.0-alpha.1 · AGPL-3.0-only")
+        Hint("MycStore · ${BuildConfig.VERSION_NAME} · AGPL-3.0-only")
     }
 }
