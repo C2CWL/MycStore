@@ -9,7 +9,7 @@ import java.security.MessageDigest
 
 const val MAX_BYTES = 1024L * 1024 * 1024
 
-data class Asset(val id: Long, val name: String, val size: Long, val digest: String?, val url: String = "")
+data class Asset(val id: Long, val name: String, val size: Long, val digest: String?, val url: String = "", val signers: List<String> = emptyList())
 
 internal fun allowedRedirect(url: URI): Boolean = url.scheme == "https" &&
     url.rawUserInfo == null && url.port in listOf(-1, 443) &&

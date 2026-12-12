@@ -36,7 +36,11 @@ fun needsDownload(source: Source, tag: String, file: Asset, local: Identity?): B
 }
 
 fun checkIdentity(source: Source, tag: String, file: Asset, apk: Identity, installed: Identity?): String {
-    if (source.key.startsWith("F-Droid|") && (source.key.address() != apk.pkg || tag != apk.code.toString())) throw Problem("package")
+    val repoPackage = fdroidPackage(source.key)
+    if (repoPackage != null) {
+        if (repoPackage != apk.pkg || tag != apk.code.toString()) throw Problem("package")
+        if (!signedAssetMatches(file, apk.signer)) throw Problem("signer")
+    }
     if (source.pkg.isNotEmpty()) {
         if (source.pkg != apk.pkg || source.variant != variant(file.name, tag)) throw Problem("package")
         if (source.signer != apk.signer) throw Problem("signer")

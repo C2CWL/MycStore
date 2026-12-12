@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.work.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -82,7 +83,9 @@ private fun notice(context: Context, id: String, text: String) {
 class Sweep(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         maintain(applicationContext)
-        for (source in applicationContext.records().sources()) checkLater(applicationContext, source.key)
+        val selected = preferredSources(applicationContext.settings.data.first())
+        for (source in applicationContext.records().sources().filter { it.allowedUpdate(selected) })
+            checkLater(applicationContext, source.key)
         Result.success()
     }
 }
@@ -94,6 +97,7 @@ class Check(context: Context, params: WorkerParameters) : CoroutineWorker(contex
         val key = inputData.getString("key") ?: return@withContext Result.failure()
         val dao = applicationContext.records()
         val before = dao.source(key) ?: return@withContext Result.success()
+        if (!before.allowedUpdate(preferredSources(applicationContext.settings.data.first()))) return@withContext Result.success()
         try {
             val release = Catalog.latest(applicationContext, key)
             dao.save(key, release)
@@ -131,6 +135,7 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { null }
         return try {
+            if (fdroidPackage(task.source) != null && !validSignedAsset(task.asset())) throw Problem("repo_update_first")
             download(ctx, task, { total -> progressNotice?.update(0, total, preparing = true) },
                 { received, total -> progressNotice?.update(received, total) }) {
                 percent = it

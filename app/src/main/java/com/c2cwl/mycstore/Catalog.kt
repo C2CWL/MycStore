@@ -8,9 +8,10 @@ import java.net.URI
 
 val providers = listOf("GitHub", "GitLab", "Codeberg", "F-Droid", "JSON")
 fun sourceKey(kind: String, input: String, preview: Boolean): String {
-    require(kind in providers)
+    require(kind in providers || kind == FDROID_REPO_KIND)
     val text = input.trim().trimEnd('/')
     val value = when (kind) {
+        FDROID_REPO_KIND -> text.also { require(parseFdroidSource(it) != null) }
         "JSON" -> secureUrl(text).also { require(it.rawQuery == null && text.length < 1024) }.toString()
         "F-Droid" -> text.removePrefix("https://f-droid.org/packages/").also {
             require(it.length < 256 && it.matches(Regex("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+")))
@@ -39,9 +40,10 @@ data class Release(val tag: String, val files: List<Asset>, val preview: Boolean
         .put("files", JSONArray(files.map { it.json() })).toString()
 }
 fun Asset.json() = JSONObject().put("id", id).put("name", name).put("size", size)
-    .put("digest", digest).put("url", url)
+    .put("digest", digest).put("url", url).also { if (signers.isNotEmpty()) it.put("signers", JSONArray(signers)) }
 fun asset(item: JSONObject) = Asset(item.getLong("id"), item.getString("name"), item.getLong("size"),
-    if (item.isNull("digest")) null else item.getString("digest"), item.optString("url", ""))
+    if (item.isNull("digest")) null else item.getString("digest"), item.optString("url", ""),
+    item.optJSONArray("signers")?.let { list -> List(list.length()) { list.getString(it) } }.orEmpty())
 fun decode(value: String): Release {
     val data = JSONObject(value)
     val list = data.getJSONArray("files")
@@ -64,15 +66,6 @@ fun normalize(kind: String, raw: String, path: String, previews: Boolean): JSONO
         assets.put(Asset(assets.length()+1L, name, size, digest, url).json())
     }
     when (kind) {
-        "F-Droid" -> {
-            val data = JSONObject(raw)
-            require(data.getString("packageName") == path)
-            val code = data.getLong("suggestedVersionCode")
-            require(code > 0)
-            val pkg = data.getJSONArray("packages").objects().first { it.getLong("versionCode") == code }
-            out.put("tag_name", "$code").put("body", pkg.getString("versionName"))
-            add("${path}_$code.apk", "https://f-droid.org/repo/${path}_$code.apk", 0)
-        }
         "Codeberg" -> {
             val data = JSONArray(raw).objects().first { !it.optBoolean("draft") && (previews || !it.optBoolean("prerelease")) }
             out.put("tag_name", data.getString("tag_name")).put("body", data.optString("body"))
@@ -109,12 +102,12 @@ object Catalog {
     suspend fun latest(context: Context, key: String): Release {
         val path = validateKey(key).address()
         val kind = key.substringBefore('|')
+        if (kind == "F-Droid" || kind == FDROID_REPO_KIND) return signedLatest(context, key)
         val previews = key.contains("|1|")
         val url = when (kind) {
             "GitHub" -> "https://api.github.com/repos/$path/" + if (previews) "releases?per_page=10" else "releases/latest"
             "GitLab" -> "https://gitlab.com/api/v4/projects/${path.replace("/", "%2F")}/releases/permalink/latest"
             "Codeberg" -> "https://codeberg.org/api/v1/repos/$path/releases?limit=20"
-            "F-Droid" -> "https://f-droid.org/api/v1/packages/$path"
             else -> path
         }
         val conn = Network(context).open(url, kind == "GitHub")

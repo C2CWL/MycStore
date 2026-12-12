@@ -11,6 +11,8 @@ import com.google.mlkit.nl.translate.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 
 class StoreModel(private val app: Application) : AndroidViewModel(app) {
@@ -25,6 +27,18 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
     val pending = MutableStateFlow<List<Source>?>(null)
     val installing = MutableStateFlow(false)
     val vaultInfo = MutableStateFlow(false to "")
+    private val fdBrowser = MutableStateFlow(FdroidUiState())
+    internal val fdState = fdBrowser.asStateFlow()
+    private val fdOperations = Mutex()
+    private val sourceSwitch = Mutex()
+
+    init {
+        action {
+            prefs.map(::preferredSources).distinctUntilChanged().collect { picked ->
+                fdBrowser.update { it.copy(selected = picked) }
+            }
+        }
+    }
 
     private fun action(body: suspend () -> Unit) = viewModelScope.launch(Dispatchers.IO) {
         try { body() }
@@ -57,6 +71,148 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    internal fun loadFdroid() = action {
+        fdOperations.withLock {
+            if (!fdBrowser.value.initialized) readFdroid()
+        }
+    }
+
+    private suspend fun readFdroid() {
+        val repos = FdroidCatalog.repos(app)
+        val entries = repos.associate { repo -> repo.id to FdroidCatalog.cached(app, repo) }
+        fdBrowser.update { old ->
+            old.copy(repos = repos, apps = entries.values.filterNotNull().flatMap { it.apps },
+                timestamps = entries.mapNotNull { (id, snapshot) -> snapshot?.let { id to it.timestamp } }.toMap(),
+                initialized = true)
+        }
+    }
+
+    internal fun syncFdroid(repo: FdroidRepo) = action {
+        if (!fdBrowser.value.initialized) fdOperations.withLock {
+            if (!fdBrowser.value.initialized) readFdroid()
+        }
+        while (true) {
+            val state = fdBrowser.value
+            if (repo.id in state.syncing) return@action
+            if (fdBrowser.compareAndSet(state, state.copy(syncing = state.syncing + repo.id,
+                    errors = state.errors - repo.id))) break
+        }
+        try {
+            val snapshot = syncedFdroid(app, repo, true)
+            fdOperations.withLock {
+                if (repo in FdroidCatalog.repos(app)) {
+                    fdBrowser.update { old ->
+                        old.copy(apps = old.apps.filterNot { it.repo.id == repo.id } + snapshot.apps,
+                            timestamps = old.timestamps + (repo.id to snapshot.timestamp))
+                    }
+                    message.value = "repo_synced"
+                }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            fdBrowser.update { it.copy(errors = it.errors + (repo.id to e.reason())) }
+        } finally {
+            fdBrowser.update { it.copy(syncing = it.syncing - repo.id) }
+        }
+    }
+
+    internal fun addFdroidRepo(name: String, url: String, fingerprint: String) = action {
+        fdOperations.withLock {
+            FdroidCatalog.add(app, name, url, fingerprint)
+            readFdroid()
+            message.value = "repo_added"
+        }
+    }
+
+    internal fun removeFdroidRepo(repo: FdroidRepo) = action {
+        fdOperations.withLock {
+            if (repo.builtIn) return@withLock
+            if (repo.id in fdBrowser.value.syncing) throw Problem("busy")
+            if (dao.sources().any { it.key.startsWith("$FDROID_REPO_KIND|") &&
+                    parseFdroidSource(it.key.address())?.first == repo.id }) throw Problem("repo_in_use")
+            FdroidCatalog.remove(app, repo)
+            fdBrowser.update { it.copy(errors = it.errors - repo.id) }
+            readFdroid()
+            message.value = "saved"
+        }
+    }
+
+    internal fun selectFdroid(
+        appEntry: FdroidApp, version: FdroidVersion? = null, download: Boolean = false,
+        done: (String) -> Unit = {}
+    ) = action {
+        fdOperations.withLock {
+            sourceSwitch.withLock {
+                val repo = FdroidCatalog.repos(app).firstOrNull { it == appEntry.repo } ?: throw Problem("repo_missing")
+                val entry = FdroidCatalog.cached(app, repo)?.apps?.firstOrNull { it.packageName == appEntry.packageName }
+                    ?: throw Problem("repo_app")
+                val rows = dao.sources().filter { it.updatePackage() == entry.packageName }
+                val preferred = preferredSources(prefs.first())[entry.packageName]
+                val key = fdroidSourceKey(repo.id, entry.packageName)
+                val current = dao.source(key)
+                val local = installed(app, entry.packageName)
+                val previous = rows.firstOrNull { it.key == preferred }
+                val previousIndexSigner = previous?.latest()?.files?.firstOrNull()?.signers.orEmpty()
+                    .sorted().joinToString("\n")
+                val reference = local?.signer ?: previous?.signer?.takeIf(String::isNotEmpty)
+                    ?: previousIndexSigner.takeIf(String::isNotEmpty)
+                    ?: rows.map { it.signer }.filter(String::isNotEmpty).distinct().singleOrNull()
+                    ?: current?.signer.orEmpty()
+                if (reference.isNotEmpty() && current?.signer?.let { it.isNotEmpty() && it != reference } == true)
+                    throw Problem("signer")
+                val versions = entry.versions.filter { fdroidCompatible(it) &&
+                    (reference.isEmpty() || matchesSigner(it.signers, reference)) }
+                val latest = versions.maxByOrNull { it.code } ?: throw Problem(if (reference.isEmpty()) "repo_variant" else "signer")
+                val selected = if (version == null) latest else versions.firstOrNull { it == version } ?:
+                    throw Problem(if (entry.versions.any { it == version }) "repo_variant" else "repo_changed")
+                if (download && local != null && selected.code < local.code) throw Problem("downgrade")
+                val release = entry.toRelease(selected)
+                val file = release.files.single()
+                if (download && current?.pkg?.isNotEmpty() == true && variant(file.name, release.tag) != current.variant)
+                    throw Problem("package")
+                val queued = LibraryDb.open(app).withTransaction {
+                    dao.add(listOf(Source(key)))
+                    dao.save(key, entry.toRelease(latest))
+                    if (download) {
+                        val task = Transfer(source = key, tag = release.tag, file = file.json().toString())
+                        if (!dao.enqueueRepoVersion(task)) throw Problem("busy")
+                        task
+                    } else null
+                }
+                try {
+                    rememberSource(app, entry.packageName, key)
+                } catch (e: Exception) {
+                    if (queued != null) withContext(NonCancellable) { dao.deleteTask(queued.id) }
+                    throw e
+                }
+                message.value = if (queued == null) "source_selected" else "queued"
+                if (queued != null) start(app, queued.id, replace = true)
+                withContext(Dispatchers.Main.immediate) { done(key) }
+            }
+        }
+    }
+
+    internal fun selectProjectSource(source: Source, done: () -> Unit = {}) = action {
+        sourceSwitch.withLock {
+            val current = dao.source(source.key) ?: throw Problem("invalid")
+            val pkg = current.updatePackage() ?: throw Problem("package")
+            val local = installed(app, pkg)
+            if (current.pkg != pkg || current.signer.isEmpty()) throw Problem("signer")
+            val preferred = preferredSources(prefs.first())[pkg]
+            val previousSigner = preferred?.let { dao.source(it) }?.signer.orEmpty()
+            val catalogSigner = if (previousSigner.isEmpty() && preferred?.startsWith("$FDROID_REPO_KIND|") == true) {
+                val previous = dao.source(preferred)?.latest()?.files?.firstOrNull()
+                if (previous != null && !matchesSigner(previous.signers, current.signer)) throw Problem("signer")
+                ""
+            } else previousSigner
+            val reference = local?.signer ?: catalogSigner
+            if (reference.isNotEmpty() && current.signer != reference) throw Problem("signer")
+            rememberSource(app, pkg, current.key)
+            message.value = "source_selected"
+            withContext(Dispatchers.Main.immediate) { done() }
+        }
+    }
+
     fun subscribe(key: String, release: Release) = action {
         dao.add(listOf(Source(key)))
         dao.save(key, release)
@@ -76,16 +232,21 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
 
     fun ignore(source: Source, tag: String) = action { dao.ignore(source.key, tag) }
     fun check(rows: List<Source>) = action {
-        rows.forEach { checkLater(app, it.key) }
+        val selected = preferredSources(prefs.first())
+        rows.filter { it.allowedUpdate(selected) }.forEach { checkLater(app, it.key) }
         message.value = "checking"
     }
     fun cancel(task: Transfer) = action { discard(app, task) }
     fun pause(task: Transfer) = action { dao.pause(task.id, now()) }
     fun retry(task: Transfer) = action {
+        val source = dao.source(task.source) ?: throw Problem("package")
+        if (!source.allowedUpdate(preferredSources(prefs.first()))) throw Problem("inactive_source")
         if (dao.retry(task.id, now())) start(app, task.id, replace = true) else message.value = "busy"
     }
 
     private suspend fun enqueue(source: Source, release: Release, asset: Asset): Boolean {
+        if (!source.allowedUpdate(preferredSources(prefs.first()))) throw Problem("inactive_source")
+        if (fdroidPackage(source.key) != null && !validSignedAsset(asset)) throw Problem("repo_update_first")
         if (!candidate(source, release)) return false
         if (source.pkg.isNotEmpty() && variant(asset.name, release.tag) != source.variant) return false
         val task = Transfer(source = source.key, tag = release.tag, file = asset.json().toString())
@@ -98,7 +259,8 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
     }
     fun batch() = action {
         var count = 0
-        for (source in dao.sources()) {
+        val selected = preferredSources(prefs.first())
+        for (source in dao.sources().filter { it.allowedUpdate(selected) }) {
             val release = source.latest() ?: continue
             if (source.pkg.isEmpty() || source.error.isNotEmpty()) continue
             val file = release.files.singleOrNull { variant(it.name, release.tag) == source.variant } ?: continue
@@ -115,6 +277,7 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
         action {
             try {
                 val source = dao.source(task.source) ?: throw Problem("package")
+                if (!source.allowedUpdate(preferredSources(prefs.first()))) throw Problem("inactive_source")
                 if (task.tag == source.ignored || task.state != "ready") throw Problem("ignored")
                 val (info, _) = inspect(app, task, source)
                 if (task.pkg != info.pkg || task.signer != info.signer || task.code != info.code) throw Problem("package")

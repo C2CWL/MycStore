@@ -27,11 +27,13 @@ import java.util.Locale
 private data class DetailInstall(val loading: Boolean, val local: Identity? = null, val unavailable: Boolean = false)
 
 @Composable
-internal fun AppDetailContent(model: StoreModel, source: Source, openDownloads: () -> Unit) {
+internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (String) -> Unit, openDownloads: () -> Unit) {
     val p = colors.current
     val context = LocalContext.current
-    val provider = source.key.substringBefore('|')
-    val address = source.key.address()
+    val catalogue by model.fdState.collectAsStateWithLifecycle()
+    val provider = preferredSourceLabel(source.key, catalogue.repos)
+    val address = fdroidPackage(source.key) ?: source.key.address()
+    val active = source.allowedUpdate(catalogue.selected)
     val release = remember(source.release) { source.latest() }
     val ignored = release != null && release.tag == source.ignored
     val epoch by model.epoch.collectAsStateWithLifecycle()
@@ -119,10 +121,11 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openDownloads: 
             if (source.checked > 0) Hint(p.t("上次检查", "Last checked") + " · " + date(source.checked))
             if (source.error.isNotEmpty()) TextLine(p.label(source.error), 14, p.danger)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                Button(p.t("检查更新", "Check for updates"), active = true) { model.check(listOf(source)) }
+                if (active) Button(p.t("检查更新", "Check for updates"), active = true) { model.check(listOf(source)) }
                 if (pending) Button(p.t("查看下载", "View downloads"), click = openDownloads)
             }
         }
+        UpdateSourcePanel(model, source, openSource)
         DetailSection(p.t("安装包", "APK variants"), p.t("选择适合此设备的单 APK", "Choose a standalone APK for this device")) {
             when {
                 release == null -> Hint(p.t("检查更新后，这里会显示该来源的安装包。", "Check for updates to load APKs from this source."))
@@ -138,7 +141,7 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openDownloads: 
                             Hint(size + " · " + if (file.digest != null) p.t("来源提供 SHA-256", "Source SHA-256 available")
                                 else p.t("下载后本地校验", "Checked locally after download"))
                             if (!matches) Hint(p.t("与已绑定的变体不匹配", "Does not match the bound variant"))
-                            else if (!pending) Button(p.t("下载此安装包", "Download this APK"), active = true) {
+                            else if (!pending && active) Button(p.t("下载此安装包", "Download this APK"), active = true) {
                                 model.queue(source, release, file)
                                 openDownloads()
                             }
