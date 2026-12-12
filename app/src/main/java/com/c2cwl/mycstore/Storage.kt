@@ -93,7 +93,7 @@ abstract class Records {
     abstract suspend fun claim(id: String, time: Long): Int
     @Query("UPDATE Transfer SET state='paused', error='', changed=:time WHERE id=:id AND state IN ('queued','running','retry')")
     abstract suspend fun pause(id: String, time: Long): Int
-    @Query("UPDATE Transfer SET state=:state, percent=:percent, error=:error, changed=:time WHERE id=:id AND state='running'")
+    @Query("UPDATE Transfer SET state=:state, percent=:percent, error=:error, changed=CASE WHEN state=:state THEN changed ELSE :time END WHERE id=:id AND state='running'")
     abstract suspend fun progress(id: String, state: String, percent: Int, error: String, time: Long): Int
     @Query("UPDATE Transfer SET state='ready', percent=100, error='', pkg=:pkg, version=:version, code=:code, signer=:signer, sha=:sha, changed=:time WHERE id=:id AND state='running'")
     abstract suspend fun finish(id: String, pkg: String, version: String, code: Long, signer: String, sha: String, time: Long): Int

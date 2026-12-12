@@ -13,9 +13,11 @@ import java.security.MessageDigest
 fun Transfer.asset() = asset(JSONObject(file))
 fun Transfer.apk(context: Context) = File(context.filesDir, "verified/$id.apk")
 fun Transfer.partial(context: Context) = File(context.filesDir, "pending/$id.part")
+private fun Transfer.parts(context: Context) = File(context.filesDir, "pending/$id.parts")
 fun Transfer.validator(context: Context) = File(context.filesDir, "pending/$id.etag")
 fun Transfer.cleanup(context: Context) {
     listOf(apk(context), partial(context), validator(context), validatorTemp(validator(context))).forEach { it.delete() }
+    parts(context).deleteRecursively()
 }
 
 // Preserve flavor / ABI markers; only remove an explicit release token.
@@ -81,7 +83,16 @@ suspend fun download(context: Context, task: Transfer, progress: suspend (Int) -
     val github = task.source.startsWith("GitHub|")
     val address = if (github) "https://api.github.com/repos/${task.source.address()}/releases/assets/${asset.id}" else asset.url
     val network = Network(context)
-    transferPayload(task.partial(context), task.validator(context), task.apk(context), asset, progress) { offset, tag ->
+    val target = task.apk(context)
+    val partial = task.partial(context)
+    val parts = task.parts(context)
+    if (!target.isFile && partial.length() == 0L && asset.size in MIN_PARALLEL_BYTES..MAX_BYTES) {
+        if (parallelPayload(parts, target, asset.size, progress) { first, last, tag ->
+                network.open(address, github, true, first, tag, last)
+            }) return@withPermit
+    }
+    parts.deleteRecursively()
+    transferPayload(partial, task.validator(context), target, asset, progress) { offset, tag ->
         network.open(address, github, true, offset, tag)
     }
 }

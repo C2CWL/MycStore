@@ -38,6 +38,7 @@ fun Library(model: StoreModel, shortcut: String?) {
         source.error.isNotEmpty() || source.latest()?.let { candidate(source, it) } == true
     } }
     val tasks by model.tasks.collectAsStateWithLifecycle(emptyList())
+    val sourceByKey = remember(sources) { sources.associateBy { it.key } }
     val message by model.message.collectAsStateWithLifecycle()
     val dark = when (prefs[theme]) { 1 -> false; 2 -> true; else -> isSystemInDarkTheme() }
     val zh = when (prefs[language]) { 1 -> true; 2 -> false; else -> LocalConfiguration.current.locales[0].language == "zh" }
@@ -127,7 +128,6 @@ fun Library(model: StoreModel, shortcut: String?) {
                                         }
                                     }
                                 }
-                                val sourceByKey = remember(sources) { sources.associateBy { it.key } }
                                 val visible = tasks.filter { task ->
                                     task.source in sourceByKey && when (downloadFilter) {
                                         1 -> task.state != "ready"

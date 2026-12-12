@@ -67,7 +67,7 @@ fun retryable(e: Exception, attempt: Int) = e is IOException && e !is Problem &&
 
 class Network(private val context: Context) {
     suspend fun open(address: String, github: Boolean = false, binary: Boolean = false,
-                     offset: Long = 0, validator: String = ""): HttpURLConnection {
+                     offset: Long = 0, validator: String = "", end: Long? = null): HttpURLConnection {
         var uri = secureUrl(address)
         if (github) {
             require(uri.host == "api.github.com" && uri.path.startsWith("/repos/"))
@@ -84,8 +84,8 @@ class Network(private val context: Context) {
                 conn.setRequestProperty("User-Agent", "MycStore-Android")
                 conn.setRequestProperty("Accept", if (binary) "application/octet-stream" else "application/json")
                 if (binary) conn.setRequestProperty("Accept-Encoding", "identity")
-                if (offset > 0) {
-                    conn.setRequestProperty("Range", "bytes=$offset-")
+                if (offset > 0 || end != null) {
+                    conn.setRequestProperty("Range", "bytes=$offset-${end ?: ""}")
                     if (validator.isNotEmpty()) conn.setRequestProperty("If-Range", validator)
                 }
                 if (auth) {
@@ -107,7 +107,7 @@ class Network(private val context: Context) {
                 }
                 when (status) {
                     200, 206, 416 -> {
-                        if (status != 200 && (!binary || offset == 0L)) throw Problem("range")
+                        if (status != 200 && (!binary || (offset == 0L && end == null))) throw Problem("range")
                         keep = true
                         return conn
                     }

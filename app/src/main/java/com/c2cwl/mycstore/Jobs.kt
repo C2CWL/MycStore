@@ -61,7 +61,7 @@ suspend fun maintain(context: Context) {
     for (dir in listOf("verified", "pending")) {
         File(context.filesDir, dir).listFiles()?.filter {
             it.nameWithoutExtension !in ids && it.lastModified() < cutoff
-        }?.forEach { it.delete() }
+        }?.forEach { if (dir == "pending" && it.extension == "parts") it.deleteRecursively() else it.delete() }
     }
     context.cacheDir.listFiles()?.filter { it.name.startsWith("download") && it.extension == "part" }?.forEach { it.delete() }
     File(context.cacheDir, "verified").listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
