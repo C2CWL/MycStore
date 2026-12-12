@@ -32,14 +32,14 @@ jobs:
             rustup target add "$target"
             local key="CARGO_TARGET_${target^^}_LINKER"
             env "${key//-/_}=$ndk/${clang}26-clang" cargo build --manifest-path native/Cargo.toml --locked --release --target "$target"
-            install -Dm644 "native/target/$target/release/libmycstore.so" "app/build/rustJni/$abi/libmycstore.so"
+            install -Dm644 "native/target/$target/release/libmycstore.so" "app/src/main/jniLibs/$abi/libmycstore.so"
           }
           build aarch64-linux-android arm64-v8a aarch64-linux-android
           build armv7-linux-androideabi armeabi-v7a armv7a-linux-androideabi
           build x86_64-linux-android x86_64 x86_64-linux-android
       - name: Build and check JNI packaging
         run: |
-          ./gradlew :app:assembleDebug
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug
           for abi in arm64-v8a armeabi-v7a x86_64; do
             unzip -t app/build/outputs/apk/debug/app-debug.apk "lib/$abi/libmycstore.so"
           done

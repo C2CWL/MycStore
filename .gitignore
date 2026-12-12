@@ -6,3 +6,4 @@ local.properties
 native/target/
 *.keystore
 *.jks
+/app/src/main/jniLibs/

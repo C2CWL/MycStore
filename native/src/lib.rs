@@ -23,15 +23,26 @@ fn rank(name: &str, abis: &[&str]) -> Option<usize> {
 
 fn select(input: &str, device: &str) -> Option<String> {
     let release: Value = serde_json::from_str(input).ok()?;
+    let release = match &release {
+        Value::Array(list) => list.iter().filter(|r| r["draft"] == false)
+            .filter(|r| r["published_at"].is_string())
+            .max_by_key(|r| r["published_at"].as_str())?,
+        single => single,
+    };
     let tag = release.get("tag_name")?.as_str()?;
     let abis: Vec<_> = device.split(',').collect();
     let mut files: Vec<_> = release.get("assets")?.as_array()?.iter().filter_map(|asset| {
         let name = asset.get("name")?.as_str()?;
-        Some((rank(name, &abis)?, name))
+        let id = asset.get("id")?.as_u64().filter(|n| *n > 0 && *n <= i64::MAX as u64)?;
+        let size = asset.get("size")?.as_u64().filter(|n| *n > 0 && *n <= i64::MAX as u64)?;
+        Some((rank(name, &abis)?, name, id, size, asset.get("digest").and_then(Value::as_str)))
     }).collect();
     files.sort_unstable();
-    let names: Vec<_> = files.iter().map(|(_, name)| name).collect();
-    Some(json!({"tag":tag, "files":names}).to_string())
+    let assets: Vec<_> = files.iter().map(|(_, name, id, size, digest)| {
+        json!({"name":name, "id":id, "size":size, "digest":digest})
+    }).collect();
+    Some(json!({"tag":tag, "files":assets, "preview":release["prerelease"] == true,
+                "notes": release["body"].as_str().unwrap_or("")} ).to_string())
 }
 
 #[cfg(target_os = "android")]
@@ -57,8 +68,32 @@ mod tests {
     use super::*;
     #[test]
     fn respects_device_order_and_excludes_debug() {
-        let output = select(r#"{"tag_name":"v1","assets":[{"name":"a-universal.apk"},{"name":"a-x86.apk"},{"name":"a-arm64-v8a.apk"},{"name":"a-debug.apk"},{"name":"a.apk.sha256"},{"name":"a-armv7.apk"}]}"#, "arm64-v8a,armeabi-v7a").unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&output).unwrap()["files"], json!(["a-arm64-v8a.apk","a-armv7.apk","a-universal.apk"]));
+        let names = ["a-universal.apk", "a-x86.apk", "a-arm64-v8a.apk", "a-debug.apk",
+                     "a.apk.sha256", "a-armv7.apk"];
+        let assets: Vec<_> = names.iter().enumerate().map(|(i, name)|
+            json!({"name":name, "id":i+1, "size":1024})).collect();
+        let input = json!({"tag_name":"v1", "assets":assets});
+        let result = select(&input.to_string(), "arm64-v8a,armeabi-v7a").unwrap();
+        let data: Value = serde_json::from_str(&result).unwrap();
+        let ids: Vec<_> = data["files"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids, [3,6,1]);
+    }
+    #[test]
+    fn latest_public_release_keeps_asset_metadata() {
+        let input = json!([
+            {"draft":true,"published_at":"2026-03-01","tag_name":"draft"},
+            {"draft":false,"published_at":"2026-01-01","tag_name":"v1","assets":[]},
+            {"draft":false,"published_at":"2026-02-01","tag_name":"v2","prerelease":true,
+             "assets":[{"id":42,"name":"app.apk","size":55,"digest":"sha256:abc"},
+                       {"name":"bad.apk","size":0}]}
+        ]);
+        let result = select(&input.to_string(), "x86").unwrap();
+        let data: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(data["tag"], "v2");
+        assert_eq!(data["preview"], true);
+        assert_eq!(data["files"].as_array().unwrap().len(), 1);
+        assert_eq!(data["files"][0]["digest"], "sha256:abc");
+        assert!(select("[]", "x86").is_none());
     }
     #[test]
     fn x86_is_not_x86_64() {
