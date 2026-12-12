@@ -45,7 +45,8 @@ fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = n
     val prefs by model.prefs.collectAsStateWithLifecycle(emptyPreferences())
     val loadedSources: List<Source>? by model.sources.collectAsStateWithLifecycle(initialValue = null)
     val sources = loadedSources.orEmpty()
-    val hints = remember(sources) { sources.filter { source ->
+    val activeSources = remember(sources, prefs) { preferredRows(sources, preferredSources(prefs)) }
+    val hints = remember(activeSources) { activeSources.filter { source ->
         source.error.isNotEmpty() || source.latest()?.let { candidate(source, it) } == true
     } }
     val tasks by model.tasks.collectAsStateWithLifecycle(emptyList())
@@ -69,6 +70,7 @@ fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = n
     var pendingDetail by rememberSaveable { mutableStateOf("") }
     var downloadFilter by rememberSaveable { mutableIntStateOf(0) }
     val pageState = rememberSaveableStateHolder()
+    LaunchedEffect(model) { model.loadFdroid() }
     fun go(tab: Int) {
         pendingDetail = ""
         route = StoreRoute(tab)
@@ -80,7 +82,7 @@ fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = n
         }
     }
     LaunchedEffect(pendingDetail, sourceByKey) {
-        if (pendingDetail.isNotEmpty() && pendingDetail in sourceByKey && route.tab == 1) {
+        if (pendingDetail.isNotEmpty() && pendingDetail in sourceByKey) {
             route = route.openDetail(pendingDetail)
             pendingDetail = ""
         }
@@ -140,7 +142,9 @@ fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = n
                                     contentPadding = PaddingValues(start = 18.dp, top = 12.dp, end = 18.dp, bottom = 22.dp)) {
                                     item {
                                         if (source == null) Hint(p.t("正在读取订阅…", "Reading subscription…"))
-                                        else AppDetailContent(model, source) {
+                                        else AppDetailContent(model, source, { key ->
+                                            if (key in sourceByKey) route = route.openDetail(key) else pendingDetail = key
+                                        }) {
                                             downloadFilter = 0
                                             route = route.downloadsFromDetail()
                                         }
@@ -182,19 +186,24 @@ fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = n
                                         if (hints.isNotEmpty()) item { TextLine(p.t("更新动态", "Updates"), 20, bold = true) }
                                         items(hints, key = { it.key }) {
                                             Card {
-                                                TextLine(it.key.address(), bold = true)
+                                                TextLine(fdroidPackage(it.key) ?: it.key.address(), bold = true)
                                                 if (it.error.isNotEmpty()) TextLine(p.label(it.error), color = p.danger)
                                                 else Hint(p.t("发布线索", "Release hint") + " · ${it.latest()?.tag}")
                                                 Button(p.t("查看详情", "View details")) { route = route.openDetail(it.key) }
                                             }
                                         }
                                     }
-                                    1 -> item { Discover(model, sources) { key ->
-                                        if (key in sourceByKey) route = route.openDetail(key) else pendingDetail = key
-                                    } }
+                                    1 -> item {
+                                        DiscoverProviders(model, sources, openSource = { key ->
+                                            if (key in sourceByKey) route = route.openDetail(key) else pendingDetail = key
+                                        }, openDownloads = {
+                                            downloadFilter = 0
+                                            go(4)
+                                        })
+                                    }
                                     2 -> {
                                         item { Field(p.t("搜索来源或包名", "Search sources or packages"), search) { search = it } }
-                                        val rows = sources.filter { it.key.contains(search, true) || it.pkg.contains(search, true) }
+                                        val rows = activeSources.filter { it.key.contains(search, true) || it.pkg.contains(search, true) }
                                         if (rows.isEmpty()) item { Hint(p.t("暂无匹配，去发现页添加来源。", "No matches. Add a source in Discover.")) }
                                         items(rows, key = { it.key }) { row ->
                                             SubscriptionRow(row) { route = route.openDetail(row.key) }
@@ -255,6 +264,21 @@ fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = n
             }
             StoreNavigation(labels, route.tab, ::go)
         }
+    }
+}
+
+@Composable
+private fun DiscoverProviders(model: StoreModel, sources: List<Source>, openSource: (String) -> Unit, openDownloads: () -> Unit) {
+    val p = colors.current
+    var catalogue by rememberSaveable { mutableStateOf(true) }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        FlowRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            StoreFilter(p.t("应用仓库", "App repositories"), catalogue) { catalogue = true }
+            StoreFilter(p.t("项目直连", "Project sources"), !catalogue) { catalogue = false }
+        }
+        if (catalogue) FdroidDiscovery(model, openSource, openDownloads)
+        else Discover(model, sources, openSource)
     }
 }
 
@@ -353,8 +377,8 @@ private fun SubscriptionRow(source: Source, open: () -> Unit) {
         Box(Modifier.size(44.dp).background(p.accent.copy(alpha = .12f), RoundedCornerShape(13.dp)),
             contentAlignment = Alignment.Center) { StoreIcon(2, p.accent, Modifier.size(21.dp)) }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            TextLine(source.key.address(), 17, bold = true)
-            Hint(source.key.substringBefore('|') + (if (source.key.contains("|1|")) " +β" else "") +
+            TextLine(fdroidPackage(source.key) ?: source.key.address(), 17, bold = true)
+            Hint((if (fdroidPackage(source.key) != null) "F-Droid" else source.key.substringBefore('|')) + (if (source.key.contains("|1|")) " +β" else "") +
                 " · " + (release?.tag ?: p.t("尚无版本", "No release yet")))
             if (source.pkg.isNotEmpty()) Hint(source.pkg)
             if (source.error.isNotEmpty()) TextLine(p.label(source.error), 13, p.danger)
@@ -378,7 +402,7 @@ private fun TaskCard(model: StoreModel, task: Transfer, source: Source, privileg
             StoreTransferIcon({ if (task.state == "ready") 1f else fraction.value }, task.state == "ready")
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 TextLine(asset.name, 17, bold = true)
-                Hint("${task.source.address()} · ${task.tag}")
+                Hint("${fdroidPackage(task.source) ?: task.source.address()} · ${task.tag}")
             }
         }
         StoreStatus(p.label(task.state), danger = task.state == "failed")

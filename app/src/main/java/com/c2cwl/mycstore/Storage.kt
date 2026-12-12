@@ -89,6 +89,15 @@ abstract class Records {
         insert(task)
         return true
     }
+    // The caller verifies this explicit version against the pinned repository cache.
+    @Transaction
+    open suspend fun enqueueRepoVersion(task: Transfer): Boolean {
+        if (fdroidPackage(task.source) == null) return false
+        val current = source(task.source) ?: return false
+        if (current.ignored == task.tag || busy(task.source, task.tag) > 0) return false
+        insert(task)
+        return true
+    }
     @Query("UPDATE Transfer SET state='running', error='', changed=MAX(:time,changed+1) WHERE id=:id AND state IN ('queued','running','retry')")
     abstract suspend fun claim(id: String, time: Long): Int
     @Query("UPDATE Transfer SET state='paused', error='', changed=MAX(:time,changed+1) WHERE id=:id AND state IN ('queued','running','retry')")

@@ -15,10 +15,9 @@ class ProviderTest {
         assertThrows(IllegalArgumentException::class.java) { sourceKey("JSON", "https://example.org/x?token=a", false) }
     }
     @Test fun adapters() {
-        val fd = normalize("F-Droid", """{"packageName":"org.example","suggestedVersionCode":42,
-            "packages":[{"versionCode":42,"versionName":"1.2"}]}""", "org.example", false)
-        assertEquals("42", fd.getString("tag_name"))
-        assertEquals("https://f-droid.org/repo/org.example_42.apk", fd.getJSONArray("assets").getJSONObject(0).getString("url"))
+        assertThrows(IllegalStateException::class.java) {
+            normalize("F-Droid", "{}", "org.example", false) // no unsigned API fallback
+        }
         val gitlab = normalize("GitLab", """{"tag_name":"v1","assets":{"links":[{"name":"Binary","url":"https://gitlab.com/app.apk"}]}}""", "a/b", false)
         assertEquals("app.apk", gitlab.getJSONArray("assets").getJSONObject(0).getString("name"))
         val codeberg = normalize("Codeberg", """[{"draft":true},{"prerelease":true},{"tag_name":"stable","assets":[]}]""", "a/b", false)
