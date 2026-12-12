@@ -80,8 +80,9 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
         message.value = "checking"
     }
     fun cancel(task: Transfer) = action { discard(app, task) }
+    fun pause(task: Transfer) = action { dao.pause(task.id, now()) }
     fun retry(task: Transfer) = action {
-        if (dao.retry(task.id, now())) start(app, task.id) else message.value = "busy"
+        if (dao.retry(task.id, now())) start(app, task.id, replace = true) else message.value = "busy"
     }
 
     private suspend fun enqueue(source: Source, release: Release, asset: Asset): Boolean {

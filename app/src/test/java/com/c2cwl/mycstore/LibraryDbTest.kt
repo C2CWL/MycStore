@@ -43,4 +43,33 @@ class LibraryDbTest {
             assertNull(dao.task(task.id))
         } finally { db.close() }
     }
+    @Test fun pausedTaskKeepsProgressAndCannotBeClaimedOrDuplicated() = runBlocking {
+        val app = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(app, LibraryDb::class.java).allowMainThreadQueries().build()
+        try {
+            val dao = db.records()
+            val key = "GitHub|0|owner/app"
+            val file = Asset(1, "app.apk", 42, null)
+            val release = Release("v1", listOf(file), false, "Notes")
+            dao.add(listOf(Source(key)))
+            dao.save(key, release)
+            val task = Transfer(source = key, tag = release.tag, file = file.json().toString())
+            assertTrue(dao.enqueue(task))
+            assertEquals(1, dao.claim(task.id, now()))
+            assertEquals(1, dao.progress(task.id, "running", 50, "", now()))
+            assertEquals(1, dao.pause(task.id, now()))
+            assertEquals("paused", dao.task(task.id)?.state)
+            assertEquals(50, dao.task(task.id)?.percent)
+            assertEquals(0, dao.claim(task.id, now()))
+            assertEquals(0, dao.progress(task.id, "retry", 60, "network", now()))
+            assertEquals(0, dao.finish(task.id, "pkg", "v1", 1, "signer", "hash", now()))
+            assertFalse(dao.enqueue(task.copy(id = "another")))
+            assertTrue(dao.retry(task.id, now()))
+            assertEquals("queued", dao.task(task.id)?.state)
+            assertEquals(50, dao.task(task.id)?.percent)
+            assertFalse(dao.retry(task.id, now()))
+            assertEquals(1, dao.claim(task.id, now()))
+            assertEquals(1, dao.finish(task.id, "pkg", "v1", 1, "signer", "hash", now()))
+        } finally { db.close() }
+    }
 }

@@ -8,8 +8,6 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
-import java.io.IOException
 import java.security.MessageDigest
 
 fun Transfer.asset() = asset(JSONObject(file))
@@ -17,7 +15,7 @@ fun Transfer.apk(context: Context) = File(context.filesDir, "verified/$id.apk")
 fun Transfer.partial(context: Context) = File(context.filesDir, "pending/$id.part")
 fun Transfer.validator(context: Context) = File(context.filesDir, "pending/$id.etag")
 fun Transfer.cleanup(context: Context) {
-    listOf(apk(context), partial(context), validator(context)).forEach { it.delete() }
+    listOf(apk(context), partial(context), validator(context), validatorTemp(validator(context))).forEach { it.delete() }
 }
 
 // Preserve flavor / ABI markers; only remove an explicit release token.
@@ -79,40 +77,11 @@ fun inspect(context: Context, task: Transfer, source: Source): Pair<Identity, St
 val downloadSlots = Semaphore(2)
 
 suspend fun download(context: Context, task: Transfer, progress: suspend (Int) -> Unit) = downloadSlots.withPermit {
-    val file = task.partial(context)
-    val validator = task.validator(context)
-    val target = task.apk(context)
-    file.parentFile!!.mkdirs()
-    target.parentFile!!.mkdirs()
     val asset = task.asset()
-    if (asset.size !in 0..MAX_BYTES) throw Problem("size")
     val github = task.source.startsWith("GitHub|")
     val address = if (github) "https://api.github.com/repos/${task.source.address()}/releases/assets/${asset.id}" else asset.url
-    val metadata = if (validator.exists()) validator.readLines() else emptyList()
-    val previous = metadata.getOrNull(1).orEmpty()
-    val expected = asset.size.takeIf { it > 0 } ?: metadata.firstOrNull()?.toLongOrNull() ?: 0L
-    var offset = resumeOffset(file.length(), expected, asset.digest, previous)
-    repeat(2) {
-        val conn = Network(context).open(address, github, true, offset, if (offset > 0) previous else "")
-        try {
-            val etag = conn.getHeaderField("ETag").orEmpty().takeIf { strong(it) }.orEmpty()
-            val append = canAppend(conn.responseCode, offset, expected, conn.getHeaderField("Content-Range"), previous, etag)
-            if (!append && conn.responseCode != 200) {
-                offset = 0
-                return@repeat
-            }
-            if (!append) offset = 0
-            val size = if (append) expected else if (asset.size > 0) asset.size else conn.contentLengthLong
-            if (size !in 1..MAX_BYTES) throw Problem("size")
-            if (file.parentFile!!.usableSpace < size - offset) throw Problem("space")
-            FileOutputStream(file, append).use { output ->
-                validator.writeText("$size\n$etag")
-                conn.inputStream.use { input -> stream(input, output, offset, size, progress) }
-            }
-            if (!file.renameTo(target)) throw IOException()
-            validator.delete()
-            return@withPermit
-        } finally { conn.disconnect() }
+    val network = Network(context)
+    transferPayload(task.partial(context), task.validator(context), task.apk(context), asset, progress) { offset, tag ->
+        network.open(address, github, true, offset, tag)
     }
-    throw Problem("range")
 }
