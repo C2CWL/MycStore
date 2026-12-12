@@ -1,4 +1,10 @@
 <resources>
     <string name="discover">发现应用</string>
     <string name="apps">我的订阅</string>
+    <string name="download_channel">安装包下载</string>
+    <string name="download_preparing">正在准备下载…</string>
+    <string name="download_verifying">正在校验安装包…</string>
+    <string name="download_pause">暂停</string>
+    <string name="download_bytes">%1$s / %2$s · %3$d%%</string>
+    <string name="download_bytes_unknown">已下载 %1$s</string>
 </resources>

@@ -27,6 +27,8 @@ class Palette(dark: Boolean, val zh: Boolean) {
     val ink = if (dark) Color.White else Color(0xFF17191F)
     val accent = if (dark) Color(0xFF98BCFF) else Color(0xFF134DAF)
     val muted = ink.copy(alpha = .73f)
+    val track = if (dark) Color(0xFF363942) else Color(0xFFE6E9F0)
+    val hairline = if (dark) Color(0xFF343740) else Color(0xFFE2E5EC)
     val danger = if (dark) Color(0xFFFFAAA9) else Color(0xFFAA2330)
     fun t(cn: String, en: String) = if (zh) cn else en
     fun label(key: String) = when (key) {
@@ -36,7 +38,8 @@ class Palette(dark: Boolean, val zh: Boolean) {
         "none" -> t("没有可排队的已绑定变体", "No eligible bound variants")
         "queued" -> t("已排队，联网后下载", "Queued · requires network")
         "running" -> t("下载与校验", "Downloading & verifying")
-        "retry" -> t("等待重试", "Retry scheduled")
+        "retry" -> t("等待自动重试", "Retry scheduled")
+        "paused" -> t("已暂停", "Paused")
         "failed" -> t("失败", "Failed")
         "ready" -> t("已校验", "Checked")
         "upgrade" -> t("可升级", "Update available")

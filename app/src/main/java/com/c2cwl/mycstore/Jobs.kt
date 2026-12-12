@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.work.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -28,17 +30,22 @@ fun checkLater(context: Context, key: String) {
     context.manager().enqueueUniqueWork(workName(key), ExistingWorkPolicy.KEEP, request)
 }
 
-fun start(context: Context, id: String) {
+fun start(context: Context, id: String, replace: Boolean = false) {
     val request = OneTimeWorkRequestBuilder<Fetch>().setConstraints(online)
         .setInputData(workDataOf("id" to id))
         .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 2, TimeUnit.MINUTES).build()
-    context.manager().enqueueUniqueWork(id, ExistingWorkPolicy.KEEP, request)
+    context.manager().enqueueUniqueWork(id, if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP, request)
 }
+
+// A replacement worker must not open the same partial file while the old worker
+// still owns its socket. Fixed stripes avoid retaining a lock per download forever.
+private val transferLocks = Array(64) { Mutex() }
+private fun transferLock(id: String) = transferLocks[(id.hashCode() and Int.MAX_VALUE) % transferLocks.size]
 
 suspend fun discard(context: Context, task: Transfer) {
     context.records().deleteTask(task.id)
     context.manager().cancelUniqueWork(task.id)
-    task.cleanup(context)
+    transferLock(task.id).withLock { task.cleanup(context) }
 }
 
 suspend fun maintain(context: Context) {
@@ -49,12 +56,12 @@ suspend fun maintain(context: Context) {
     for (task in tasks) {
         if (task.state in listOf("ready", "failed")) {
             if (task.changed < cutoff) discard(context, task)
-        } else start(context, task.id)
+        } else if (task.state != "paused") start(context, task.id)
     }
     for (dir in listOf("verified", "pending")) {
         File(context.filesDir, dir).listFiles()?.filter {
             it.nameWithoutExtension !in ids && it.lastModified() < cutoff
-        }?.forEach { it.delete() }
+        }?.forEach { if (dir == "pending" && it.extension == "parts") it.deleteRecursively() else it.delete() }
     }
     context.cacheDir.listFiles()?.filter { it.name.startsWith("download") && it.extension == "part" }?.forEach { it.delete() }
     File(context.cacheDir, "verified").listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
@@ -103,20 +110,34 @@ class Check(context: Context, params: WorkerParameters) : CoroutineWorker(contex
     }
 }
 
+private class PausedTransfer : Exception()
+
 class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val id = inputData.getString("id") ?: return@withContext Result.failure()
+        transferLock(id).withLock { fetch(id) }
+    }
+
+    private suspend fun fetch(id: String): Result {
         val ctx = applicationContext
         val dao = ctx.records()
-        val task = dao.task(id) ?: return@withContext Result.success()
+        val task = dao.task(id) ?: return Result.success()
         var percent = task.percent
         suspend fun update(state: String, error: String = "") = dao.progress(id, state, percent, error, now()) > 0
-        if (!update("running")) return@withContext Result.success()
-        try {
-            download(ctx, task) {
+        if (dao.claim(id, now()) == 0) return Result.success()
+        val started = dao.task(id)?.takeIf { it.state == "running" } ?: return Result.success()
+        val progressNotice = try {
+            DownloadNotice.create(ctx, started, this.id)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { null }
+        return try {
+            download(ctx, task, { total -> progressNotice?.update(0, total, preparing = true) },
+                { received, total -> progressNotice?.update(received, total) }) {
                 percent = it
-                if (!update("running")) throw CancellationException()
+                if (!update("running")) throw PausedTransfer()
             }
+            currentCoroutineContext().ensureActive()
+            progressNotice?.verifying()
             val source = dao.source(task.source) ?: throw Problem("package")
             if (source.ignored == task.tag) throw Problem("ignored")
             val (info, sha) = inspect(ctx, task, source)
@@ -124,15 +145,20 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
                 dao.inspected(task.source, task.tag, info.code, info.pkg)
                 if (source.pkg.isNotEmpty()) dao.verified(task.source, task.file, task.tag, info.code)
                 notice(ctx, id, "✓ ${info.pkg} · ${info.name}")
-            } else task.cleanup(ctx)
+            }
             Result.success()
-        } catch (e: CancellationException) { throw e }
+        } catch (_: PausedTransfer) { Result.success() }
+        catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             val retry = retryable(e, runAttemptCount)
-            if (e is Problem) task.cleanup(ctx)
-            update(if (retry) "retry" else "failed", e.reason())
-            if (retry) Result.retry() else Result.failure()
+            if (e is Problem && e.reason != "space") {
+                percent = 0
+                task.cleanup(ctx)
+            }
+            if (!update(if (retry) "retry" else "failed", e.reason())) Result.success()
+            else if (retry) Result.retry() else Result.failure()
         } finally {
+            progressNotice?.close()
             withContext(NonCancellable) { if (dao.task(id) == null) task.cleanup(ctx) }
         }
     }

@@ -37,20 +37,22 @@ internal fun verify(asset: Asset, input: InputStream): String {
 }
 
 fun resumeOffset(length: Long, expected: Long, digest: String?, etag: String): Long =
-    if (length in 1 until expected && (digest != null || strong(etag))) length else 0L
+    if (expected in 1..MAX_BYTES && length in 1 until expected && (digest != null || strong(etag))) length else 0L
 
-fun strong(etag: String) = etag.length >= 2 && etag.first() == '"' && etag.last() == '"'
+fun strong(etag: String) = etag.length in 2..1024 && etag.first() == '"' && etag.last() == '"' &&
+    etag.substring(1, etag.lastIndex).all { it == '!' || it in '#'..'~' || it in '\u0080'..'\u00ff' }
 
 fun canAppend(status: Int, offset: Long, size: Long, range: String?, previous: String, current: String): Boolean =
     status == 206 && offset > 0L && range == "bytes $offset-${size - 1}/$size" &&
         (!strong(previous) || previous == current)
 
 suspend fun stream(input: InputStream, output: OutputStream, offset: Long, size: Long,
-                   progress: suspend (Int) -> Unit) {
+                   bytes: (Long) -> Unit = {}, progress: suspend (Int) -> Unit) {
     if (size !in 1..MAX_BYTES || offset !in 0 until size) throw Problem("size")
     val buffer = ByteArray(65536)
     var total = offset
-    var last = -1
+    var last = (offset * 100 / size).toInt()
+    var lastUpdate = System.nanoTime()
     while (true) {
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
         val n = input.read(buffer)
@@ -59,8 +61,13 @@ suspend fun stream(input: InputStream, output: OutputStream, offset: Long, size:
         if (total > size) throw Problem("size")
         output.write(buffer, 0, n)
         val percent = (total * 100 / size).toInt()
-        if (percent != last) progress(percent)
-        last = percent
+        val time = System.nanoTime()
+        if (percent != last || time - lastUpdate >= 1_000_000_000L) {
+            progress(percent)
+            bytes(total)
+            last = percent
+            lastUpdate = time
+        }
     }
     if (total != size) throw IOException("incomplete")
 }

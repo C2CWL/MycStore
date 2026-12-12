@@ -80,7 +80,7 @@ abstract class Records {
     @Query("SELECT * FROM Transfer") abstract suspend fun tasks(): List<Transfer>
     @Query("SELECT * FROM Transfer WHERE id=:id") abstract suspend fun task(id: String): Transfer?
     @Insert abstract suspend fun insert(task: Transfer)
-    @Query("SELECT count(*) FROM Transfer WHERE source=:key AND (state IN ('queued','running','retry') OR (state='ready' AND tag=:tag))")
+    @Query("SELECT count(*) FROM Transfer WHERE source=:key AND (state IN ('queued','running','retry','paused') OR (state='ready' AND tag=:tag))")
     abstract suspend fun busy(key: String, tag: String): Int
     @Transaction
     open suspend fun enqueue(task: Transfer): Boolean {
@@ -89,7 +89,13 @@ abstract class Records {
         insert(task)
         return true
     }
-    @Query("UPDATE Transfer SET state=:state, percent=:percent, error=:error, changed=:time WHERE id=:id AND state IN ('queued','running','retry')")
+    @Query("UPDATE Transfer SET state='running', error='', changed=MAX(:time,changed+1) WHERE id=:id AND state IN ('queued','running','retry')")
+    abstract suspend fun claim(id: String, time: Long): Int
+    @Query("UPDATE Transfer SET state='paused', error='', changed=MAX(:time,changed+1) WHERE id=:id AND state IN ('queued','running','retry')")
+    abstract suspend fun pause(id: String, time: Long): Int
+    @Query("UPDATE Transfer SET state='paused', error='', changed=MAX(:time,changed+1) WHERE id=:id AND state='running' AND changed=:started")
+    abstract suspend fun pauseRun(id: String, started: Long, time: Long): Int
+    @Query("UPDATE Transfer SET state=:state, percent=:percent, error=:error, changed=CASE WHEN state=:state THEN changed ELSE :time END WHERE id=:id AND state='running'")
     abstract suspend fun progress(id: String, state: String, percent: Int, error: String, time: Long): Int
     @Query("UPDATE Transfer SET state='ready', percent=100, error='', pkg=:pkg, version=:version, code=:code, signer=:signer, sha=:sha, changed=:time WHERE id=:id AND state='running'")
     abstract suspend fun finish(id: String, pkg: String, version: String, code: Long, signer: String, sha: String, time: Long): Int
@@ -98,10 +104,12 @@ abstract class Records {
     open suspend fun retry(id: String, time: Long): Boolean {
         val row = task(id) ?: return false
         val current = source(row.source) ?: return false
-        if (current.ignored == row.tag || busy(row.source, row.tag) > 0) return false
+        if (current.ignored == row.tag || busyOthers(id, row.source, row.tag) > 0) return false
         return requeue(id, time) > 0
     }
-    @Query("UPDATE Transfer SET state='queued', error='', changed=:time WHERE id=:id AND state='failed'")
+    @Query("SELECT count(*) FROM Transfer WHERE id!=:id AND source=:source AND (state IN ('queued','running','retry','paused') OR (state='ready' AND tag=:tag))")
+    abstract suspend fun busyOthers(id: String, source: String, tag: String): Int
+    @Query("UPDATE Transfer SET state='queued', error='', changed=MAX(:time,changed+1) WHERE id=:id AND state IN ('failed','paused')")
     abstract suspend fun requeue(id: String, time: Long): Int
 }
 
