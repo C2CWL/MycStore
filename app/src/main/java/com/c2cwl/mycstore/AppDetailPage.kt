@@ -59,7 +59,7 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openDownloads: 
     val checkedFile = remember(source.verifiedAsset) {
         source.verifiedAsset.takeIf(String::isNotBlank)?.let { runCatching { asset(JSONObject(it)) }.getOrNull() }
     }
-    val candidateVerified = boundFile != null && release != null && source.verifiedTag == release.tag &&
+    val candidateVerified = boundFile != null && source.verifiedTag == release.tag &&
         source.verifiedCode >= 0 && checkedFile == boundFile
     val releaseStatus = when {
         release == null -> p.t("尚未获取版本", "No release fetched")
@@ -85,6 +85,15 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openDownloads: 
         heroTitle.filter { it.isLetterOrDigit() }.take(2).uppercase(Locale.ROOT).ifEmpty { "APK" }
     }
     var removeConfirmation by rememberSaveable(source.key) { mutableStateOf(false) }
+    var fileLimit by rememberSaveable(source.key, release?.tag) { mutableIntStateOf(8) }
+    val visibleFiles = remember(release, source.pkg, source.variant, fileLimit) {
+        release?.let { current ->
+            val files = if (source.pkg.isEmpty()) current.files else current.files.sortedBy {
+                if (variant(it.name, current.tag) == source.variant) 0 else 1
+            }
+            files.take(fileLimit)
+        }.orEmpty()
+    }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(17.dp)) {
         Card {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -119,19 +128,24 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openDownloads: 
                 release == null -> Hint(p.t("检查更新后，这里会显示该来源的安装包。", "Check for updates to load APKs from this source."))
                 release.files.isEmpty() -> Hint(p.t("没有匹配设备的单 APK。", "No matching standalone APKs."))
                 ignored -> Hint(p.t("这个版本已被忽略。取消忽略后可以下载。", "This release is ignored. Unignore it to download."))
-                else -> for ((index, file) in release.files.withIndex()) {
-                    if (index > 0) DetailDivider()
-                    val matches = source.pkg.isEmpty() || variant(file.name, release.tag) == source.variant
-                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        TextLine(file.name, 15, bold = true)
-                        val size = if (file.size > 0) Formatter.formatFileSize(context, file.size) else p.t("大小待获取", "Size not reported")
-                        Hint(size + " · " + if (file.digest != null) p.t("来源提供 SHA-256", "Source SHA-256 available")
-                            else p.t("下载后本地校验", "Checked locally after download"))
-                        if (!matches) Hint(p.t("与已绑定的变体不匹配", "Does not match the bound variant"))
-                        else if (!pending) Button(p.t("下载此安装包", "Download this APK"), active = true) {
-                            model.queue(source, release, file)
-                            openDownloads()
+                else -> {
+                    for ((index, file) in visibleFiles.withIndex()) {
+                        if (index > 0) DetailDivider()
+                        val matches = source.pkg.isEmpty() || variant(file.name, release.tag) == source.variant
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            TextLine(file.name, 15, bold = true)
+                            val size = if (file.size > 0) Formatter.formatFileSize(context, file.size) else p.t("大小待获取", "Size not reported")
+                            Hint(size + " · " + if (file.digest != null) p.t("来源提供 SHA-256", "Source SHA-256 available")
+                                else p.t("下载后本地校验", "Checked locally after download"))
+                            if (!matches) Hint(p.t("与已绑定的变体不匹配", "Does not match the bound variant"))
+                            else if (!pending) Button(p.t("下载此安装包", "Download this APK"), active = true) {
+                                model.queue(source, release, file)
+                                openDownloads()
+                            }
                         }
+                    }
+                    if (visibleFiles.size < release.files.size) Button(p.t("显示更多安装包", "Show more APKs")) {
+                        fileLimit += 8
                     }
                 }
             }
