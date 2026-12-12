@@ -1,0 +1,181 @@
+package com.c2cwl.mycstore
+
+import android.app.Activity
+import android.app.Application
+import android.net.Uri
+import androidx.datastore.preferences.core.*
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
+import com.google.mlkit.nl.translate.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.tasks.await
+import org.json.JSONObject
+
+class StoreModel(private val app: Application) : AndroidViewModel(app) {
+    val dao = app.records()
+    val sources = dao.watchSources()
+    val tasks = dao.watchTasks()
+    val prefs = app.settings.data
+    val message = MutableStateFlow("")
+    val lookup = MutableStateFlow<Pair<String, Release>?>(null)
+    val loading = MutableStateFlow(false)
+    val epoch = MutableStateFlow(0)
+    val pending = MutableStateFlow<List<Source>?>(null)
+    val installing = MutableStateFlow(false)
+    val vaultInfo = MutableStateFlow(false to "")
+
+    private fun action(body: suspend () -> Unit) = viewModelScope.launch(Dispatchers.IO) {
+        try { body() }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { message.value = e.reason() }
+    }
+
+    init {
+        action {
+            migrate(app, dao)
+            maintain(app)
+            schedule(app, prefs.first()[automatic] == true)
+        }
+        action { readVault() }
+    }
+
+    fun <T> setting(key: Preferences.Key<T>, value: T) = action {
+        val saved = app.settings.edit { it[key] = value }
+        if (key == automatic) schedule(app, saved[automatic] == true)
+    }
+
+    fun discover(kind: String, text: String, preview: Boolean) {
+        if (!loading.compareAndSet(false, true)) return
+        lookup.value = null
+        action {
+            try {
+                val key = sourceKey(kind, text, preview)
+                lookup.value = key to Catalog.latest(app, key)
+            } finally { loading.value = false }
+        }
+    }
+
+    fun subscribe(key: String, release: Release) = action {
+        dao.add(listOf(Source(key)))
+        dao.save(key, release)
+        message.value = "saved"
+    }
+
+    fun remove(source: Source) = action {
+        val rows = LibraryDb.open(app).withTransaction {
+            val tasks = dao.tasks().filter { it.source == source.key }
+            tasks.forEach { dao.deleteTask(it.id) }
+            dao.remove(source.key)
+            dao.clearHistory(source.key)
+            tasks
+        }
+        rows.forEach { discard(app, it) }
+    }
+
+    fun ignore(source: Source, tag: String) = action { dao.ignore(source.key, tag) }
+    fun check(rows: List<Source>) = action {
+        rows.forEach { checkLater(app, it.key) }
+        message.value = "checking"
+    }
+    fun cancel(task: Transfer) = action { discard(app, task) }
+    fun retry(task: Transfer) = action {
+        if (dao.retry(task.id, now()) > 0) start(app, task.id)
+    }
+
+    private suspend fun enqueue(source: Source, release: Release, asset: Asset): Boolean {
+        if (!candidate(source, release)) return false
+        if (source.pkg.isNotEmpty() && variant(asset.name, release.tag) != source.variant) return false
+        val task = Transfer(source = source.key, tag = release.tag, file = asset.json().toString())
+        if (!dao.enqueue(task)) return false
+        start(app, task.id)
+        return true
+    }
+    fun queue(source: Source, release: Release, asset: Asset) = action {
+        message.value = if (enqueue(source, release, asset)) "queued" else "busy"
+    }
+    fun batch() = action {
+        var count = 0
+        for (source in dao.sources()) {
+            val release = source.latest() ?: continue
+            if (source.pkg.isEmpty() || source.error.isNotEmpty()) continue
+            val file = release.files.singleOrNull { variant(it.name, release.tag) == source.variant } ?: continue
+            if (enqueue(source, release, file)) count++
+        }
+        message.value = if (count > 0) "queued" else "none"
+    }
+
+    fun confirm(task: Transfer, activity: Activity?, privileged: Boolean = false) {
+        if (!installing.compareAndSet(false, true)) return
+        action {
+            try {
+                val source = dao.source(task.source) ?: throw Problem("package")
+                if (task.tag == source.ignored || task.state != "ready") throw Problem("ignored")
+                val (info, _) = inspect(app, task, source)
+                if (task.pkg != info.pkg || task.signer != info.signer || task.code != info.code) throw Problem("package")
+                if (dao.task(task.id) == null) throw Problem("invalid")
+                if (activity == null) {
+                    if (dao.bind(source.key, info.pkg, info.signer, variant(task.asset().name, task.tag)) == 0) throw Problem("package")
+                    message.value = "saved"
+                } else {
+                    if (source.pkg.isEmpty()) throw Problem("package")
+                    if (installed(app, info.pkg)?.code == info.code) throw Problem("current")
+                    withContext(Dispatchers.Main) {
+                        if (activity.isFinishing || activity.isDestroyed) return@withContext
+                        if (privileged && prefs.first()[shizuku] == true) privilegedInstall(app, task.apk(app))
+                        else systemInstall(activity, task.apk(app))
+                    }
+                    epoch.update { it + 1 }
+                }
+            } finally { installing.value = false }
+        }
+    }
+
+    private fun readVault() {
+        val vault = Vault(app)
+        vaultInfo.value = vault.get("github").isNotEmpty() to vault.get("dav").let {
+            if (it.isEmpty()) "" else JSONObject(it).getString("url")
+        }
+    }
+    fun token(value: String) = action {
+        require(value.all { it.code in 33..126 })
+        Vault(app).put("github", value)
+        app.settings.edit { it.remove(blockedUntil); it.remove(quota); it.remove(resetAt) }
+        readVault()
+        message.value = "saved"
+    }
+    fun server(url: String, user: String, pass: String) = action {
+        val data = if (url.isBlank()) "" else {
+            require(secureUrl(url).rawQuery == null && ':' !in user)
+            JSONObject().put("url", url).put("user", user).put("pass", pass).toString()
+        }
+        Vault(app).put("dav", data)
+        readVault()
+        message.value = "saved"
+    }
+    fun transfer(export: Boolean, uri: Uri? = null) = action {
+        val data = if (export) backup(dao.sources()) else null
+        val result = if (uri == null) dav(app, data) else document(app, uri, data)
+        if (result == null) message.value = "saved" else pending.value = restore(result)
+    }
+    fun merge(rows: List<Source>) = action {
+        dao.add(rows)
+        pending.value = null
+        message.value = "saved"
+    }
+}
+
+suspend fun translate(notes: String, chinese: Boolean): String {
+    val options = TranslatorOptions.Builder()
+        .setSourceLanguage(if (chinese) TranslateLanguage.ENGLISH else TranslateLanguage.CHINESE)
+        .setTargetLanguage(if (chinese) TranslateLanguage.CHINESE else TranslateLanguage.ENGLISH).build()
+    val client = Translation.getClient(options)
+    try {
+        client.downloadModelIfNeeded().await()
+        return notes.chunked(3500).joinTranslated { client.translate(it).await() }
+    } finally { client.close() }
+}
+private suspend fun List<String>.joinTranslated(block: suspend (String) -> String): String = buildString {
+    for (text in this@joinTranslated) append(block(text))
+}

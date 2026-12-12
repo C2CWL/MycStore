@@ -4,98 +4,107 @@ import android.content.Context
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URI
 import java.security.MessageDigest
 
-class ReadyApk(val file: File, val name: String, val packageId: String, val version: String,
-               val hash: String, val matched: Boolean, val fingerprints: String, val status: String)
-
-private fun openAsset(repo: String, id: Long): HttpURLConnection {
-    var url = URI("https://api.github.com/repos/$repo/releases/assets/$id")
-    repeat(4) {
-        val connection = url.toURL().openConnection() as HttpURLConnection
-        var keep = false
-        try {
-            connection.instanceFollowRedirects = false
-            connection.connectTimeout = 15000
-            connection.readTimeout = 30000
-            connection.setRequestProperty("Accept", "application/octet-stream")
-            connection.setRequestProperty("User-Agent", "MycStore-Android")
-            when (val code = connection.responseCode) {
-                200 -> {
-                    keep = true
-                    return connection
-                }
-                301, 302, 303, 307, 308 -> {
-                    val location = connection.getHeaderField("Location") ?: throw IOException("缺少下载链接")
-                    url = url.resolve(location)
-                    if (!allowedRedirect(url)) throw IOException("非 GitHub 下载地址")
-                }
-                else -> throw IOException("下载请求失败：$code")
-            }
-        } finally {
-            if (!keep) connection.disconnect()
-        }
-    }
-    throw IOException("下载重定向次数过多")
+fun Transfer.asset() = asset(JSONObject(file))
+fun Transfer.apk(context: Context) = File(context.filesDir, "verified/$id.apk")
+fun Transfer.partial(context: Context) = File(context.filesDir, "pending/$id.part")
+fun Transfer.validator(context: Context) = File(context.filesDir, "pending/$id.etag")
+fun Transfer.cleanup(context: Context) {
+    listOf(apk(context), partial(context), validator(context)).forEach { it.delete() }
 }
 
+// Preserve flavor / ABI markers; only remove an explicit release token.
+fun variant(name: String, tag: String): String {
+    val version = tag.removePrefix("v").removePrefix("V")
+    if (version.isBlank()) return name
+    return name.replace(Regex("(?i)(^|[-_.+])v?${Regex.escape(version)}(?=[-_.+]|$)"), "$1#")
+}
+
+data class Identity(val pkg: String, val code: Long, val signer: String, val name: String = "")
+
+fun checkIdentity(source: Source, tag: String, file: Asset, apk: Identity, installed: Identity?): String {
+    if (source.key.startsWith("F-Droid|") && (source.key.address() != apk.pkg || tag != apk.code.toString())) throw Problem("package")
+    if (source.pkg.isNotEmpty()) {
+        if (source.pkg != apk.pkg || source.variant != variant(file.name, tag)) throw Problem("package")
+        if (source.signer != apk.signer) throw Problem("signer")
+    }
+    if (installed == null) return if (BuildVisibility.restricted()) "unknown" else "absent"
+    if (installed.signer != apk.signer) throw Problem("signer")
+    if (installed.code > apk.code) throw Problem("downgrade")
+    return if (installed.code == apk.code) "current" else "upgrade"
+}
+
+private object BuildVisibility { fun restricted() = Build.VERSION.SDK_INT >= 30 }
+
 @Suppress("DEPRECATION")
-private fun PackageInfo.signers(): Set<String> {
+private fun flags() = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+
+@Suppress("DEPRECATION")
+private fun PackageInfo.identity(): Identity {
     val certs = if (Build.VERSION.SDK_INT >= 28) signingInfo?.apkContentsSigners else signatures
-    if (certs.isNullOrEmpty()) throw IOException("无法读取 APK 签名")
-    return certs.map { MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).hex() }.toSet()
+    if (certs.isNullOrEmpty()) throw Problem("signer")
+    val signer = certs.map { MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).hex() }.sorted().joinToString("\n")
+    return Identity(packageName, if (Build.VERSION.SDK_INT >= 28) longVersionCode else versionCode.toLong(), signer, versionName.orEmpty())
 }
 
 @Suppress("DEPRECATION")
-private fun inspect(context: Context, file: File, asset: Asset, sha: String): ReadyApk {
-    val pm = context.packageManager
-    val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
-        else PackageManager.GET_SIGNATURES
-    val apk = pm.getPackageArchiveInfo(file.absolutePath, flags) ?: throw IOException("无效的 APK 或签名")
-    val signers = apk.signers()
-    val existing = try {
-        pm.getPackageInfo(apk.packageName, flags)
-    } catch (_: PackageManager.NameNotFoundException) { null }
-    val status = if (existing == null) "未检测到可见的已安装版本，请核对来源" else {
-        if (existing.signers() != signers) throw IOException("签名与已安装版本不同，已阻止安装")
-        fun PackageInfo.code() = if (Build.VERSION.SDK_INT >= 28) longVersionCode else versionCode.toLong()
-        if (apk.code() < existing.code()) throw IOException("版本低于已安装应用，已阻止降级")
-        "已安装 ${existing.versionName} · 签名相同"
-    }
-    return ReadyApk(file, asset.name, apk.packageName, apk.versionName ?: "未知版本", sha,
-        asset.digest != null, signers.joinToString("\n"), status)
+fun installed(context: Context, pkg: String): Identity? = try {
+    context.packageManager.getPackageInfo(pkg, flags()).identity()
+} catch (_: PackageManager.NameNotFoundException) { null }
+
+@Suppress("DEPRECATION")
+fun inspect(context: Context, task: Transfer, source: Source): Pair<Identity, String> {
+    val file = task.apk(context)
+    val asset = task.asset()
+    val sha = file.inputStream().use { verify(if (asset.size == 0L) asset.copy(size = file.length()) else asset, it) }
+    if (task.sha.isNotEmpty() && task.sha != sha) throw Problem("hash")
+    val info = context.packageManager.getPackageArchiveInfo(file.path, flags())?.identity() ?: throw Problem("invalid")
+    checkIdentity(source, task.tag, asset, info, installed(context, info.pkg))
+    return info to sha
 }
 
-suspend fun download(context: Context, repo: String, asset: Asset, progress: (Int) -> Unit): ReadyApk {
-    if (asset.size !in 1..MAX_BYTES) throw IOException("仅支持 1 GiB 以内的 APK")
-    val dir = File(context.cacheDir, "verified").apply { mkdirs() }
-    dir.listFiles()?.filter { it.lastModified() < System.currentTimeMillis() - 86400000L }?.forEach { it.delete() }
-    if (dir.usableSpace < asset.size) throw IOException("可用空间不足")
-    val temporary = File.createTempFile("download", ".part", context.cacheDir)
-    val task = currentCoroutineContext()
-    try {
-        val connection = openAsset(repo, asset.id)
-        val sha = try {
-            connection.inputStream.use { input ->
-                temporary.outputStream().use { output ->
-                    copyChecked(asset, input, output) { task.ensureActive(); progress(it) }
-                }
-            }
-        } finally { connection.disconnect() }
-        task.ensureActive()
-        val target = File(dir, "$sha.apk")
-        if (!temporary.renameTo(target)) throw IOException("保存文件失败")
+val downloadSlots = Semaphore(2)
+
+suspend fun download(context: Context, task: Transfer, progress: suspend (Int) -> Unit) = downloadSlots.withPermit {
+    val file = task.partial(context)
+    val validator = task.validator(context)
+    val target = task.apk(context)
+    file.parentFile!!.mkdirs()
+    target.parentFile!!.mkdirs()
+    val asset = task.asset()
+    if (asset.size !in 0..MAX_BYTES) throw Problem("size")
+    val github = task.source.startsWith("GitHub|")
+    val address = if (github) "https://api.github.com/repos/${task.source.address()}/releases/assets/${asset.id}" else asset.url
+    val previous = if (validator.exists()) validator.readText() else ""
+    var offset = resumeOffset(file.length(), asset.size, asset.digest, previous)
+    repeat(2) {
+        val conn = Network(context).open(address, github, true, offset, if (offset > 0) previous else "")
         try {
-            return inspect(context, target, asset, sha)
-        } catch (e: Exception) {
-            target.delete()
-            throw e
-        }
-    } finally { temporary.delete() }
+            val etag = conn.getHeaderField("ETag").orEmpty().takeIf { strong(it) }.orEmpty()
+            val append = canAppend(conn.responseCode, offset, asset.size, conn.getHeaderField("Content-Range"), previous, etag)
+            if (!append && conn.responseCode != 200) {
+                offset = 0
+                return@repeat
+            }
+            if (!append) offset = 0
+            val size = if (asset.size > 0) asset.size else conn.contentLengthLong
+            if (size !in 1..MAX_BYTES) throw Problem("size")
+            if (file.parentFile!!.usableSpace < size - offset) throw Problem("space")
+            FileOutputStream(file, append).use { output ->
+                validator.writeText(etag)
+                conn.inputStream.use { input -> stream(input, output, offset, size, progress) }
+            }
+            if (!file.renameTo(target)) throw IOException()
+            validator.delete()
+            return@withPermit
+        } finally { conn.disconnect() }
+    }
+    throw Problem("range")
 }

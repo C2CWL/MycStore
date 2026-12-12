@@ -1,125 +1,133 @@
 package com.c2cwl.mycstore
 
-import android.app.Application
+import android.content.Context
 import android.os.Build
-import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
 import org.json.JSONObject
-import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
+import java.net.URI
+
+val providers = listOf("GitHub", "GitLab", "Codeberg", "F-Droid", "JSON")
+fun sourceKey(kind: String, input: String, preview: Boolean): String {
+    require(kind in providers)
+    val text = input.trim().trimEnd('/')
+    val value = when (kind) {
+        "JSON" -> secureUrl(text).also { require(it.rawQuery == null && text.length < 1024) }.toString()
+        "F-Droid" -> text.removePrefix("https://f-droid.org/packages/").also {
+            require(it.length < 256 && it.matches(Regex("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+")))
+        }
+        else -> {
+            val host = if (kind == "Codeberg") "codeberg.org" else "${kind.lowercase()}.com"
+            val path = text.removePrefix("https://$host/")
+            val parts = path.split('/')
+            require(parts.size in 2..(if (kind == "GitLab") 10 else 2) && parts.all {
+                it.matches(Regex("[a-zA-Z0-9_.-]{1,100}")) && it !in listOf(".", "..")
+            })
+            if (kind == "GitHub") path.lowercase() else path
+        }
+    }
+    return "$kind|${if (preview && kind in listOf("GitHub", "Codeberg")) 1 else 0}|$value"
+}
+fun String.address() = substringAfterLast('|')
+fun validateKey(key: String): String {
+    require(sourceKey(key.substringBefore('|'), key.address(), key.contains("|1|")) == key)
+    return key
+}
+fun Source.latest() = if (release.isEmpty()) null else decode(release)
+
+data class Release(val tag: String, val files: List<Asset>, val preview: Boolean, val notes: String) {
+    fun encode() = JSONObject().put("tag", tag).put("preview", preview).put("notes", notes)
+        .put("files", JSONArray(files.map { it.json() })).toString()
+}
+fun Asset.json() = JSONObject().put("id", id).put("name", name).put("size", size)
+    .put("digest", digest).put("url", url)
+fun asset(item: JSONObject) = Asset(item.getLong("id"), item.getString("name"), item.getLong("size"),
+    if (item.isNull("digest")) null else item.getString("digest"), item.optString("url", ""))
+fun decode(value: String): Release {
+    val data = JSONObject(value)
+    val list = data.getJSONArray("files")
+    return Release(data.getString("tag"), List(list.length()) { asset(list.getJSONObject(it)) },
+        data.getBoolean("preview"), data.getString("notes"))
+}
+
+private fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
+
+// Normalize other feeds into the same Rust ABI ranker. Zero means size must be learned over HTTPS.
+fun normalize(kind: String, raw: String, path: String, previews: Boolean): JSONObject {
+    val out = JSONObject()
+    val assets = JSONArray()
+    fun add(name: String, url: String, size: Long, digest: String? = null) {
+        if (!name.endsWith(".apk", true)) return
+        require(name.length <= 256 && size in 0..MAX_BYTES)
+        val host = secureUrl(url).host
+        if (kind == "JSON") require(host == secureUrl(path).host && size > 0 &&
+            digest?.matches(Regex("sha256:[0-9a-fA-F]{64}")) == true)
+        assets.put(Asset(assets.length()+1L, name, size, digest, url).json())
+    }
+    when (kind) {
+        "F-Droid" -> {
+            val data = JSONObject(raw)
+            require(data.getString("packageName") == path)
+            val code = data.getLong("suggestedVersionCode")
+            require(code > 0)
+            val pkg = data.getJSONArray("packages").objects().first { it.getLong("versionCode") == code }
+            out.put("tag_name", "$code").put("body", pkg.getString("versionName"))
+            add("${path}_$code.apk", "https://f-droid.org/repo/${path}_$code.apk", 0)
+        }
+        "Codeberg" -> {
+            val data = JSONArray(raw).objects().first { !it.optBoolean("draft") && (previews || !it.optBoolean("prerelease")) }
+            out.put("tag_name", data.getString("tag_name")).put("body", data.optString("body"))
+                .put("prerelease", data.optBoolean("prerelease"))
+            for (file in data.getJSONArray("assets").objects()) {
+                add(file.getString("name"), file.getString("browser_download_url"), file.getLong("size"))
+            }
+        }
+        "GitLab" -> {
+            val data = JSONObject(raw)
+            out.put("tag_name", data.getString("tag_name")).put("body", data.optString("description"))
+            for (file in data.getJSONObject("assets").getJSONArray("links").objects()) {
+                val url = file.getString("url")
+                val name = file.optString("name").takeIf { it.endsWith(".apk", true) }
+                    ?: URI(url).path?.substringAfterLast('/') ?: continue
+                add(name, url, 0)
+            }
+        }
+        "JSON" -> {
+            val data = JSONObject(raw)
+            out.put("tag_name", data.getString("tag")).put("body", data.optString("notes"))
+            for (file in data.getJSONArray("files").objects()) add(file.getString("name"),
+                file.getString("url"), file.getLong("size"), "sha256:${file.getString("sha256")}")
+        }
+        else -> error("Unsupported feed")
+    }
+    return out.put("assets", assets)
+}
 
 object Catalog {
     init { System.loadLibrary("mycstore") }
     private external fun selectApks(raw: String, device: String): String?
 
-    fun latest(repo: String, previews: Boolean): Release {
-        val endpoint = if (previews) "releases?per_page=10" else "releases/latest"
-        val connection = URL("https://api.github.com/repos/$repo/$endpoint")
-            .openConnection() as HttpURLConnection
-        try {
-            connection.connectTimeout = 10000
-            connection.readTimeout = 15000
-            connection.instanceFollowRedirects = false
-            connection.setRequestProperty("User-Agent", "MycStore-Android")
-            when (val code = connection.responseCode) {
-                200 -> Unit
-                404 -> throw IOException("找不到公开仓库或正式版发布记录")
-                403, 429 -> throw IOException("请求受限，请稍后再试")
-                else -> throw IOException("GitHub 返回 $code")
-            }
-            val raw = connection.inputStream.bufferedReader().use { reader ->
-                val buffer = CharArray(8192)
-                buildString {
-                    while (true) {
-                        val n = reader.read(buffer)
-                        if (n < 0) break
-                        if (length + n > 2_000_000) throw IOException("发布信息过大")
-                        append(buffer, 0, n)
-                    }
-                }
-            }
-            val result = selectApks(raw, Build.SUPPORTED_ABIS.joinToString(","))
-                ?: throw IOException("没有可用的发布记录或解析失败")
-            val data = JSONObject(result)
-            val files = data.getJSONArray("files")
-            return Release(repo, data.getString("tag"), List(files.length()) {
-                val item = files.getJSONObject(it)
-                Asset(item.getLong("id"), item.getString("name"), item.getLong("size"),
-                    if (item.isNull("digest")) null else item.getString("digest"))
-            }, data.getBoolean("preview"), data.getString("notes"))
-        } finally {
-            connection.disconnect()
+    suspend fun latest(context: Context, key: String): Release {
+        val path = validateKey(key).address()
+        val kind = key.substringBefore('|')
+        val previews = key.contains("|1|")
+        val url = when (kind) {
+            "GitHub" -> "https://api.github.com/repos/$path/" + if (previews) "releases?per_page=10" else "releases/latest"
+            "GitLab" -> "https://gitlab.com/api/v4/projects/${path.replace("/", "%2F")}/releases/permalink/latest"
+            "Codeberg" -> "https://codeberg.org/api/v1/repos/$path/releases?limit=20"
+            "F-Droid" -> "https://f-droid.org/api/v1/packages/$path"
+            else -> path
         }
-    }
-}
-
-data class Release(val repo: String, val tag: String, val files: List<Asset>, val preview: Boolean, val notes: String)
-data class Screen(val saved: List<String>, val loading: Boolean = false,
-                  val result: Release? = null, val error: String? = null,
-                  val transfer: Asset? = null, val percent: Int = 0, val ready: ReadyApk? = null)
-
-class StoreModel(app: Application) : AndroidViewModel(app) {
-    private val prefs = app.getSharedPreferences("sources", 0)
-    private val state = MutableStateFlow(Screen(prefs.getStringSet("repos", emptySet()).orEmpty().sorted()))
-    val screen = state.asStateFlow()
-
-    fun toggle(repo: String) {
-        val saved = state.value.saved.toMutableSet()
-        if (!saved.add(repo)) saved.remove(repo)
-        prefs.edit().putStringSet("repos", saved).apply()
-        state.value = state.value.copy(saved = saved.sorted())
-    }
-
-    private var job: Job? = null
-    fun cancel() { job?.cancel() }
-
-    fun fetch(asset: Asset) {
-        val current = state.value
-        val release = current.result ?: return
-        if (current.transfer != null) return
-        state.value = current.copy(transfer = asset, ready = null, percent = 0, error = null)
-        job = viewModelScope.launch {
-            try {
-                val apk = withContext(Dispatchers.IO) {
-                    download(getApplication(), release.repo, asset) { n -> state.update { it.copy(percent = n) } }
-                }
-                state.update { it.copy(ready = apk) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                state.update { it.copy(error = if (e.javaClass == IOException::class.java) e.message
-                    else "下载或解析失败，请检查网络与安装包") }
-            } finally {
-                state.update { it.copy(transfer = null) }
-            }
+        val conn = Network(context).open(url, kind == "GitHub")
+        val raw = try { conn.inputStream.bounded() } finally { conn.disconnect() }
+        val external = if (kind == "GitHub") null else normalize(kind, raw, path, previews)
+        val ranked = selectApks(external?.toString() ?: raw, Build.SUPPORTED_ABIS.joinToString(","))
+            ?: throw Problem("invalid")
+        val result = decode(ranked)
+        require(result.tag.isNotBlank() && result.tag.length <= 256)
+        val files = result.files.take(100).map { file ->
+            require(file.name.length <= 256)
+            if (external == null) file else asset(external.getJSONArray("assets").getJSONObject(file.id.toInt()-1))
         }
-    }
-
-    fun check(text: String, previews: Boolean) {
-        if (state.value.loading || state.value.transfer != null) return
-        val repo = text.trim().removePrefix("https://github.com/").trimEnd('/').lowercase()
-        if (!repo.matches(Regex("[a-z0-9][a-z0-9-]{0,38}/[a-z0-9._-]{1,100}")) ||
-            repo.substringAfter('/') in listOf(".", "..")) {
-            state.value = Screen(state.value.saved, error = "请输入 owner/repo 或 GitHub 仓库网址")
-            return
-        }
-        state.value = Screen(state.value.saved, loading = true)
-        viewModelScope.launch {
-            try {
-                val result = withContext(Dispatchers.IO) { Catalog.latest(repo, previews) }
-                state.value = Screen(state.value.saved, result = result)
-            } catch (e: IOException) {
-                state.value = Screen(state.value.saved, error = e.message ?: "网络连接失败")
-            }
-        }
+        return result.copy(notes = result.notes.take(16000), files = files)
     }
 }

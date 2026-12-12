@@ -1,0 +1,114 @@
+package com.c2cwl.mycstore
+
+import android.content.Context
+import androidx.datastore.preferences.core.*
+import androidx.datastore.preferences.preferencesDataStore
+import androidx.room.*
+import kotlinx.coroutines.flow.Flow
+import java.util.UUID
+
+val Context.settings by preferencesDataStore("preferences")
+val automatic = booleanPreferencesKey("automatic")
+val theme = intPreferencesKey("theme")
+val language = intPreferencesKey("language")
+val shizuku = booleanPreferencesKey("shizuku")
+val quota = stringPreferencesKey("quota")
+val resetAt = longPreferencesKey("reset")
+val blockedUntil = longPreferencesKey("blocked")
+
+@Entity
+data class Source(
+    @PrimaryKey val key: String,
+    val release: String = "",
+    val checked: Long = 0,
+    val error: String = "",
+    val ignored: String = "",
+    val pkg: String = "",
+    val signer: String = "",
+    val variant: String = ""
+)
+
+@Entity(primaryKeys = ["source", "tag"])
+data class Revision(val source: String, val tag: String, val seen: Long,
+                    val code: Long? = null, val pkg: String = "")
+
+@Entity(indices = [Index("source")])
+data class Transfer(
+    @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val source: String, val tag: String, val file: String,
+    val state: String = "queued", val percent: Int = 0, val error: String = "",
+    val pkg: String = "", val version: String = "", val code: Long = 0,
+    val signer: String = "", val sha: String = "", val changed: Long = now()
+)
+
+fun now() = System.currentTimeMillis()
+
+@Dao
+abstract class Records {
+    @Query("SELECT * FROM Source ORDER BY `key`")
+    abstract fun watchSources(): Flow<List<Source>>
+    @Query("SELECT * FROM Source") abstract suspend fun sources(): List<Source>
+    @Query("SELECT * FROM Source WHERE `key`=:key") abstract suspend fun source(key: String): Source?
+    @Insert(onConflict = OnConflictStrategy.IGNORE) abstract suspend fun add(rows: List<Source>)
+    @Query("UPDATE Source SET ignored=:tag WHERE `key`=:key") abstract suspend fun ignore(key: String, tag: String)
+    @Query("UPDATE Source SET error=:error WHERE `key`=:key") abstract suspend fun error(key: String, error: String)
+    @Query("UPDATE Source SET release=:json, checked=:time, error='' WHERE `key`=:key")
+    abstract suspend fun updateRelease(key: String, json: String, time: Long): Int
+    @Query("UPDATE Source SET pkg=:pkg, signer=:signer, variant=:variant WHERE `key`=:key AND (pkg='' OR (pkg=:pkg AND signer=:signer AND variant=:variant))")
+    abstract suspend fun bind(key: String, pkg: String, signer: String, variant: String): Int
+    @Query("DELETE FROM Source WHERE `key`=:key") abstract suspend fun remove(key: String)
+    @Query("DELETE FROM Revision WHERE source=:key") abstract suspend fun clearHistory(key: String)
+    @Query("SELECT * FROM Revision WHERE source=:key ORDER BY seen DESC LIMIT 10")
+    abstract fun history(key: String): Flow<List<Revision>>
+    @Insert(onConflict = OnConflictStrategy.IGNORE) abstract suspend fun record(row: Revision)
+    @Query("UPDATE Revision SET code=:code, pkg=:pkg WHERE source=:key AND tag=:tag")
+    abstract suspend fun inspected(key: String, tag: String, code: Long, pkg: String)
+    @Transaction
+    open suspend fun save(key: String, result: Release) {
+        val time = now()
+        if (updateRelease(key, result.encode(), time) > 0) record(Revision(key, result.tag, time))
+    }
+
+    @Query("SELECT * FROM Transfer ORDER BY changed DESC") abstract fun watchTasks(): Flow<List<Transfer>>
+    @Query("SELECT * FROM Transfer") abstract suspend fun tasks(): List<Transfer>
+    @Query("SELECT * FROM Transfer WHERE id=:id") abstract suspend fun task(id: String): Transfer?
+    @Insert abstract suspend fun insert(task: Transfer)
+    @Query("SELECT count(*) FROM Transfer WHERE source=:key AND state IN ('queued','running','retry','ready')")
+    abstract suspend fun busy(key: String): Int
+    @Transaction
+    open suspend fun enqueue(task: Transfer): Boolean {
+        val current = source(task.source) ?: return false
+        if (busy(task.source) > 0 || current.ignored == task.tag || current.latest()?.tag != task.tag) return false
+        insert(task)
+        return true
+    }
+    @Query("UPDATE Transfer SET state=:state, percent=:percent, error=:error, changed=:time WHERE id=:id AND state IN ('queued','running','retry')")
+    abstract suspend fun progress(id: String, state: String, percent: Int, error: String, time: Long): Int
+    @Query("UPDATE Transfer SET state='ready', percent=100, error='', pkg=:pkg, version=:version, code=:code, signer=:signer, sha=:sha, changed=:time WHERE id=:id AND state='running'")
+    abstract suspend fun finish(id: String, pkg: String, version: String, code: Long, signer: String, sha: String, time: Long): Int
+    @Query("DELETE FROM Transfer WHERE id=:id") abstract suspend fun deleteTask(id: String)
+    @Query("UPDATE Transfer SET state='queued', error='', changed=:time WHERE id=:id AND state='failed'")
+    abstract suspend fun retry(id: String, time: Long): Int
+}
+
+@Database(entities = [Source::class, Revision::class, Transfer::class], version = 1, exportSchema = false)
+abstract class LibraryDb : RoomDatabase() {
+    abstract fun records(): Records
+    companion object {
+        @Volatile private var db: LibraryDb? = null
+        fun open(context: Context): LibraryDb = db ?: synchronized(this) {
+            db ?: Room.databaseBuilder(context.applicationContext, LibraryDb::class.java, "library.db")
+                .build().also { db = it }
+        }
+    }
+}
+
+fun Context.records() = LibraryDb.open(this).records()
+
+suspend fun migrate(context: Context, dao: Records) {
+    val old = context.getSharedPreferences("sources", 0)
+    val repos = old.getStringSet("repos", null) ?: return
+    dao.add(repos.mapNotNull { runCatching { Source(sourceKey("GitHub", it, false)) }.getOrNull() })
+    // Only retire legacy storage after Room commits; IGNORE protects newer bindings on replay.
+    old.edit().remove("repos").commit()
+}

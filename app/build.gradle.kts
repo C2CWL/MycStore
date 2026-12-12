@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application") version "9.3.1"
     id("org.jetbrains.kotlin.plugin.compose") version "2.3.21"
+    id("com.google.devtools.ksp") version "2.3.13"
 }
 
 android {
@@ -13,10 +14,22 @@ android {
         versionCode = 1
         versionName = "0.1.0-alpha.1"
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; aidl = true }
 }
 
 dependencies {
+    ksp("androidx.room:room-compiler:2.8.5")
+    implementation("androidx.room:room-runtime:2.8.5")
+    implementation("androidx.work:work-runtime-ktx:2.11.2")
+    implementation("androidx.datastore:datastore-preferences:1.2.1")
+    implementation("androidx.compose.animation:animation")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.0")
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    implementation("com.google.mlkit:translate:17.0.3")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2")
+    testImplementation("org.json:json:20250517")
     implementation("androidx.core:core:1.19.0")
     testImplementation("junit:junit:4.13.2")
     implementation(platform("androidx.compose:compose-bom:2026.06.01"))

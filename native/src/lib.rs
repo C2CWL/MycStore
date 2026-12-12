@@ -34,7 +34,7 @@ fn select(input: &str, device: &str) -> Option<String> {
     let mut files: Vec<_> = release.get("assets")?.as_array()?.iter().filter_map(|asset| {
         let name = asset.get("name")?.as_str()?;
         let id = asset.get("id")?.as_u64().filter(|n| *n > 0 && *n <= i64::MAX as u64)?;
-        let size = asset.get("size")?.as_u64().filter(|n| *n > 0 && *n <= i64::MAX as u64)?;
+        let size = asset.get("size")?.as_u64().filter(|n| (*n > 0 || asset["url"].is_string()) && *n <= i64::MAX as u64)?;
         Some((rank(name, &abis)?, name, id, size, asset.get("digest").and_then(Value::as_str)))
     }).collect();
     files.sort_unstable();

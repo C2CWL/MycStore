@@ -1,6 +1,5 @@
 package com.c2cwl.mycstore
 
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.URI
 import org.junit.Assert.*
@@ -9,7 +8,7 @@ import org.junit.Test
 class AssetTest {
     private val sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     private val apk = Asset(1, "demo.apk", 3, "sha256:$sha")
-    private fun copy(asset: Asset) = copyChecked(asset, "abc".byteInputStream(), ByteArrayOutputStream()) {}
+    private fun copy(asset: Asset) = verify(asset, "abc".byteInputStream())
 
     @Test fun checksDigestAndLength() {
         assertEquals(sha, copy(apk))
