@@ -3,7 +3,9 @@ package com.c2cwl.mycstore
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.*
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -12,9 +14,17 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
@@ -33,7 +43,8 @@ fun date(time: Long): String = DateFormat.getDateTimeInstance(DateFormat.SHORT, 
 @Composable
 fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = null) {
     val prefs by model.prefs.collectAsStateWithLifecycle(emptyPreferences())
-    val sources by model.sources.collectAsStateWithLifecycle(emptyList())
+    val loadedSources: List<Source>? by model.sources.collectAsStateWithLifecycle(initialValue = null)
+    val sources = loadedSources.orEmpty()
     val hints = remember(sources) { sources.filter { source ->
         source.error.isNotEmpty() || source.latest()?.let { candidate(source, it) } == true
     } }
@@ -45,21 +56,45 @@ fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = n
     val p = remember(dark, zh) { Palette(dark, zh) }
     val labels = if (zh) listOf("首页", "发现", "应用", "设置", "下载") else listOf("Home", "Discover", "Apps", "Settings", "Downloads")
     var search by rememberSaveable { mutableStateOf("") }
-    var expanded by rememberSaveable { mutableStateOf("") }
-    var tab by rememberSaveable { mutableIntStateOf(when (shortcut) {
-        "com.c2cwl.mycstore.DISCOVER" -> 1
-        "com.c2cwl.mycstore.APPS" -> 2
-        else -> 0
-    }) }
+    var route by rememberSaveable(stateSaver = listSaver<StoreRoute, Any>(
+        save = { listOf(it.tab, it.detailKey, it.origin) },
+        restore = { StoreRoute(it[0] as Int, it[1] as String, it[2] as Int) }
+    )) {
+        mutableStateOf(StoreRoute(when (shortcut) {
+            "com.c2cwl.mycstore.DISCOVER" -> 1
+            "com.c2cwl.mycstore.APPS" -> 2
+            else -> 0
+        }))
+    }
+    var pendingDetail by rememberSaveable { mutableStateOf("") }
     var downloadFilter by rememberSaveable { mutableIntStateOf(0) }
     val pageState = rememberSaveableStateHolder()
+    fun go(tab: Int) {
+        pendingDetail = ""
+        route = StoreRoute(tab)
+    }
     LaunchedEffect(openDownloadsRequest) {
         if (openDownloadsRequest != null) {
             downloadFilter = 0
-            tab = 4
+            go(4)
         }
     }
-    BackHandler(tab != 0) { tab = 0 }
+    LaunchedEffect(pendingDetail, sourceByKey) {
+        if (pendingDetail.isNotEmpty() && pendingDetail in sourceByKey && route.tab == 1) {
+            route = route.openDetail(pendingDetail)
+            pendingDetail = ""
+        }
+    }
+    LaunchedEffect(route.detailKey, loadedSources) {
+        if (route.detailKey.isNotEmpty() && loadedSources != null && route.detailKey !in sourceByKey) {
+            pageState.removeState("detail:${route.detailKey}")
+            route = if (route.showingDetail) route.back() else StoreRoute(route.tab)
+        }
+    }
+    BackHandler(route.tab != 0) {
+        pendingDetail = ""
+        route = route.back()
+    }
     LifecycleResumeEffect(model) {
         model.epoch.value++
         onPauseOrDispose { }
@@ -69,96 +104,156 @@ fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = n
     }
     CompositionLocalProvider(colors provides p) {
         Column(Modifier.fillMaxSize().background(p.paper).safeDrawingPadding().imePadding()) {
-            if (message.isNotEmpty()) Box(Modifier.fillMaxWidth().background(p.surface)
-                .semantics { liveRegion = LiveRegionMode.Polite }.clickable { model.message.value = "" }.padding(14.dp)) {
-                TextLine(p.label(message), 15, p.accent)
-            }
-            Crossfade(tab, Modifier.weight(1f), label = "page") { page ->
-                pageState.SaveableStateProvider(page) {
-                    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                        item {
-                            StoreHeading(if (page == 0) "MycStore" else labels[page], when (page) {
-                                0 -> p.t("应用更新与订阅", "Your apps and updates")
-                                1 -> p.t("从可信来源发现应用", "Find apps from sources you trust")
-                                2 -> p.t("管理订阅与安装包", "Manage subscriptions and APKs")
-                                3 -> p.t("外观、检查与安装偏好", "Appearance, checks and installation")
-                                else -> p.t("下载进度与安装包", "Transfers and APKs")
-                            })
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                AnimatedContent(
+                    targetState = route,
+                    modifier = Modifier.fillMaxSize().clipToBounds(),
+                    transitionSpec = {
+                        val transform = when {
+                            targetState.showingDetail && !initialState.showingDetail ->
+                                (fadeIn(tween(150)) + slideInHorizontally(tween(220)) { it / 6 })
+                                    .togetherWith(ExitTransition.KeepUntilTransitionsFinished)
+                            initialState.showingDetail && !targetState.showingDetail ->
+                                EnterTransition.None.togetherWith(fadeOut(tween(155)) +
+                                    slideOutHorizontally(tween(195)) { it / 6 }).apply { targetContentZIndex = -1f }
+                            else -> fadeIn(tween(145)).togetherWith(ExitTransition.KeepUntilTransitionsFinished)
                         }
-                        when (page) {
-                            0 -> {
-                                item {
-                                    val pending = tasks.count { it.state != "ready" }
-                                    Card {
-                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            StoreStat(sources.size, p.t("订阅", "Subscriptions"), Modifier.weight(1f)) { search = ""; tab = 2 }
-                                            StoreStat(pending, p.t("未完成", "Pending"), Modifier.weight(1f)) { downloadFilter = 1; tab = 4 }
-                                            StoreStat(tasks.count { it.state == "ready" }, p.t("已校验", "Verified"), Modifier.weight(1f)) { downloadFilter = 2; tab = 4 }
+                        transform.using(null)
+                    },
+                    label = "Store page",
+                    contentKey = { it.visualKey }
+                ) { destination ->
+                    val page = destination.tab
+                    val outgoing = if (destination.visualKey == route.visualKey) Modifier else Modifier
+                        .clearAndSetSemantics { hideFromAccessibility() }
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                            }
+                        }
+                    pageState.SaveableStateProvider(destination.visualKey) {
+                        if (destination.showingDetail) {
+                            Column(outgoing.fillMaxSize().background(p.paper)) {
+                                DetailBar { route = route.back() }
+                                val source = sourceByKey[destination.detailKey]
+                                LazyColumn(Modifier.fillMaxWidth().weight(1f),
+                                    contentPadding = PaddingValues(start = 18.dp, top = 12.dp, end = 18.dp, bottom = 22.dp)) {
+                                    item {
+                                        if (source == null) Hint(p.t("正在读取订阅…", "Reading subscription…"))
+                                        else AppDetailContent(model, source) {
+                                            downloadFilter = 0
+                                            route = route.downloadsFromDetail()
                                         }
-                                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            if (sources.isEmpty()) Button(p.t("发现应用", "Find apps"), active = true) { tab = 1 }
-                                            else {
-                                                Button(p.t("检查全部", "Check all"), active = true) { model.check(sources) }
-                                                Button(p.t("下载已绑定更新", "Queue bound updates")) { model.batch() }
+                                    }
+                                }
+                            }
+                        } else {
+                            LazyColumn(outgoing.fillMaxSize().background(p.paper), contentPadding = PaddingValues(18.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                item {
+                                    StoreHeading(if (page == 0) "MycStore" else labels[page], when (page) {
+                                        0 -> p.t("应用更新与订阅", "Your apps and updates")
+                                        1 -> p.t("从可信来源发现应用", "Find apps from sources you trust")
+                                        2 -> p.t("管理订阅与安装包", "Manage subscriptions and APKs")
+                                        3 -> p.t("外观、检查与安装偏好", "Appearance, checks and installation")
+                                        else -> p.t("下载进度与安装包", "Transfers and APKs")
+                                    })
+                                }
+                                when (page) {
+                                    0 -> {
+                                        item {
+                                            val pending = tasks.count { it.state != "ready" }
+                                            Card {
+                                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    StoreStat(sources.size, p.t("订阅", "Subscriptions"), Modifier.weight(1f)) { search = ""; go(2) }
+                                                    StoreStat(pending, p.t("未完成", "Pending"), Modifier.weight(1f)) { downloadFilter = 1; go(4) }
+                                                    StoreStat(tasks.count { it.state == "ready" }, p.t("已校验", "Verified"), Modifier.weight(1f)) { downloadFilter = 2; go(4) }
+                                                }
+                                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    if (sources.isEmpty()) Button(p.t("发现应用", "Find apps"), active = true) { go(1) }
+                                                    else {
+                                                        Button(p.t("检查全部", "Check all"), active = true) { model.check(sources) }
+                                                        Button(p.t("下载已绑定更新", "Queue bound updates")) { model.batch() }
+                                                    }
+                                                    Button(labels[4]) { downloadFilter = 0; go(4) }
+                                                }
                                             }
-                                            Button(labels[4]) { downloadFilter = 0; tab = 4 }
+                                        }
+                                        if (hints.isNotEmpty()) item { TextLine(p.t("更新动态", "Updates"), 20, bold = true) }
+                                        items(hints, key = { it.key }) {
+                                            Card {
+                                                TextLine(it.key.address(), bold = true)
+                                                if (it.error.isNotEmpty()) TextLine(p.label(it.error), color = p.danger)
+                                                else Hint(p.t("发布线索", "Release hint") + " · ${it.latest()?.tag}")
+                                                Button(p.t("查看详情", "View details")) { route = route.openDetail(it.key) }
+                                            }
                                         }
                                     }
-                                }
-                                if (hints.isNotEmpty()) item { TextLine(p.t("更新动态", "Updates"), 20, bold = true) }
-                                items(hints, key = { it.key }) {
-                                    Card {
-                                        TextLine(it.key.address(), bold = true)
-                                        if (it.error.isNotEmpty()) TextLine(p.label(it.error), color = p.danger)
-                                        else Hint(p.t("发布线索", "Release hint") + " · ${it.latest()?.tag}")
-                                        Button(labels[2]) { expanded = it.key; search = it.key.address(); tab = 2 }
-                                    }
-                                }
-                            }
-                            1 -> item { Discover(model, sources) { expanded = it; search = it.address(); tab = 2 } }
-                            2 -> {
-                                item { Field(p.t("搜索来源或包名", "Search sources or packages"), search) { search = it } }
-                                val rows = sources.filter { it.key.contains(search, true) || it.pkg.contains(search, true) }
-                                if (rows.isEmpty()) item { Hint(p.t("暂无匹配，去发现页添加来源。", "No matches. Add a source in Discover.")) }
-                                items(rows, key = { it.key }) { row ->
-                                    Subscription(model, row, expanded == row.key, { expanded = it }) { downloadFilter = 0; tab = 4 }
-                                }
-                            }
-                            3 -> item { SettingsPage(model, prefs) }
-                            4 -> {
-                                item {
-                                    FlowRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(7.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        listOf(p.t("全部", "All"), p.t("未完成", "Pending"), p.t("已校验", "Verified")).forEachIndexed { index, label ->
-                                            StoreFilter(label, downloadFilter == index) { downloadFilter = index }
+                                    1 -> item { Discover(model, sources) { key ->
+                                        if (key in sourceByKey) route = route.openDetail(key) else pendingDetail = key
+                                    } }
+                                    2 -> {
+                                        item { Field(p.t("搜索来源或包名", "Search sources or packages"), search) { search = it } }
+                                        val rows = sources.filter { it.key.contains(search, true) || it.pkg.contains(search, true) }
+                                        if (rows.isEmpty()) item { Hint(p.t("暂无匹配，去发现页添加来源。", "No matches. Add a source in Discover.")) }
+                                        items(rows, key = { it.key }) { row ->
+                                            SubscriptionRow(row) { route = route.openDetail(row.key) }
                                         }
                                     }
-                                }
-                                val visible = tasks.filter { task ->
-                                    task.source in sourceByKey && when (downloadFilter) {
-                                        1 -> task.state != "ready"
-                                        2 -> task.state == "ready"
-                                        else -> true
+                                    3 -> item { SettingsPage(model, prefs) }
+                                    4 -> {
+                                        item {
+                                            FlowRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(7.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                listOf(p.t("全部", "All"), p.t("未完成", "Pending"), p.t("已校验", "Verified")).forEachIndexed { index, label ->
+                                                    StoreFilter(label, downloadFilter == index) { downloadFilter = index }
+                                                }
+                                            }
+                                        }
+                                        val visible = tasks.filter { task ->
+                                            task.source in sourceByKey && when (downloadFilter) {
+                                                1 -> task.state != "ready"
+                                                2 -> task.state == "ready"
+                                                else -> true
+                                            }
+                                        }
+                                        if (visible.isEmpty()) item {
+                                            Card {
+                                                StoreIcon(4, p.accent, Modifier.size(28.dp))
+                                                TextLine(p.t("暂无${if (downloadFilter == 2) "已校验的安装包" else "下载任务"}",
+                                                    if (downloadFilter == 2) "No verified APKs" else "No downloads here"), 20, bold = true)
+                                                Hint(p.t("在应用详情选择安装包后，下载进度会显示在这里。", "Choose an APK from an app’s details to track it here."))
+                                                Button(p.t("查看应用", "View apps")) { search = ""; go(2) }
+                                            }
+                                        }
+                                        items(visible, key = { it.id }) { task ->
+                                            TaskCard(model, task, sourceByKey.getValue(task.source), prefs[shizuku] == true)
+                                        }
                                     }
-                                }
-                                if (visible.isEmpty()) item {
-                                    Card {
-                                        StoreIcon(4, p.accent, Modifier.size(28.dp))
-                                        TextLine(p.t("暂无${if (downloadFilter == 2) "已校验的安装包" else "下载任务"}",
-                                            if (downloadFilter == 2) "No verified APKs" else "No downloads here"), 20, bold = true)
-                                        Hint(p.t("在应用详情选择安装包后，下载进度会显示在这里。", "Choose an APK from an app’s details to track it here."))
-                                        Button(p.t("查看应用", "View apps")) { search = ""; tab = 2 }
-                                    }
-                                }
-                                items(visible, key = { it.id }) { task ->
-                                    TaskCard(model, task, sourceByKey.getValue(task.source), prefs[shizuku] == true)
                                 }
                             }
                         }
                     }
                 }
+                AnimatedContent(
+                    targetState = message,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp, vertical = 10.dp),
+                    contentAlignment = Alignment.BottomCenter,
+                    transitionSpec = { fadeIn(tween(140)).togetherWith(fadeOut(tween(110))).using(null) },
+                    label = "Store feedback"
+                ) { entry ->
+                    if (entry.isNotEmpty()) {
+                        val shape = RoundedCornerShape(17.dp)
+                        Box(Modifier.fillMaxWidth().clip(shape).background(p.surface)
+                            .border(1.dp, p.hairline, shape)
+                            .semantics { liveRegion = LiveRegionMode.Polite }
+                            .clickable { model.message.compareAndSet(entry, "") }
+                            .padding(horizontal = 15.dp, vertical = 11.dp)) {
+                            TextLine(p.label(entry), 15, p.accent)
+                        }
+                    }
+                }
             }
-            StoreNavigation(labels, tab) { tab = it }
+            StoreNavigation(labels, route.tab, ::go)
         }
     }
 }
@@ -231,42 +326,40 @@ private fun Details(release: Release) {
 }
 
 @Composable
-private fun Subscription(model: StoreModel, source: Source, open: Boolean, select: (String) -> Unit, home: () -> Unit) {
+private fun DetailBar(back: () -> Unit) {
     val p = colors.current
-    Card {
-        val release = remember(source.release) { source.latest() }
-        TextLine(source.key.address(), 18, bold = true)
-        Hint(source.key.substringBefore('|') + (if (source.key.contains("|1|")) " +β" else "") + " · " + (release?.tag ?: "—"))
-        if (source.pkg.isNotEmpty()) Hint(source.pkg + " · " + source.variant)
-        if (source.error.isNotEmpty()) TextLine(p.label(source.error), color = p.danger)
-        if (source.checked > 0) Hint(date(source.checked))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(if (open) p.t("收起", "Close") else p.t("详情与下载", "Details & APKs")) { select(if (open) "" else source.key) }
-            Button(p.t("检查", "Check")) { model.check(listOf(source)) }
+    Column(Modifier.fillMaxWidth().background(p.surface)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Button(p.t("‹  返回", "‹  Back"), click = back)
+            TextLine(p.t("应用详情", "App details"), 16, bold = true)
+            Spacer(Modifier.width(74.dp))
         }
-        if (open) {
-            if (source.signer.isNotEmpty()) Hint(p.t("信任的签名", "Trusted signer") + " · SHA-256\n${source.signer}")
-            if (release != null) {
-                Details(release)
-                val ignored = source.ignored == release.tag
-                Button(if (ignored) p.t("取消忽略", "Unignore") else p.t("忽略此版本", "Ignore release")) {
-                    model.ignore(source, if (ignored) "" else release.tag)
-                }
-                if (!ignored) for (file in release.files) {
-                    if (source.pkg.isEmpty() || source.variant == variant(file.name, release.tag)) {
-                        Button("↓ ${file.name}" + if (file.size > 0) " · ${android.text.format.Formatter.formatFileSize(LocalContext.current, file.size)}" else "") {
-                            model.queue(source, release, file); home()
-                        }
-                    } else Hint("${file.name} · " + p.t("变体不匹配", "Variant mismatch"))
-                }
-            }
-            val history by remember(source.key) { model.dao.history(source.key) }.collectAsStateWithLifecycle(emptyList())
-            if (history.isNotEmpty()) Hint(p.t("近期版本", "Recent versions") + "\n" + history.joinToString("\n") { "${it.tag} · ${it.pkg} ${it.code ?: "—"}" })
-            var confirm by remember { mutableStateOf(false) }
-            Button(if (confirm) p.t("确认移除订阅、任务和信任记录", "Confirm removal of source, tasks & trust") else p.t("移除订阅", "Remove subscription"), danger = true) {
-                if (confirm) model.remove(source) else confirm = true
-            }
+        Spacer(Modifier.fillMaxWidth().height(1.dp).background(p.hairline))
+    }
+}
+
+@Composable
+private fun SubscriptionRow(source: Source, open: () -> Unit) {
+    val p = colors.current
+    val release = remember(source.release) { source.latest() }
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(p.surface)
+            .clickable(role = Role.Button, onClickLabel = p.t("查看应用详情", "View app details"), onClick = open)
+            .padding(horizontal = 15.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(Modifier.size(44.dp).background(p.accent.copy(alpha = .12f), RoundedCornerShape(13.dp)),
+            contentAlignment = Alignment.Center) { StoreIcon(2, p.accent, Modifier.size(21.dp)) }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            TextLine(source.key.address(), 17, bold = true)
+            Hint(source.key.substringBefore('|') + (if (source.key.contains("|1|")) " +β" else "") +
+                " · " + (release?.tag ?: p.t("尚无版本", "No release yet")))
+            if (source.pkg.isNotEmpty()) Hint(source.pkg)
+            if (source.error.isNotEmpty()) TextLine(p.label(source.error), 13, p.danger)
         }
+        TextLine("›", 24, p.muted)
     }
 }
 
@@ -279,10 +372,10 @@ private fun TaskCard(model: StoreModel, task: Transfer, source: Source, privileg
     val busy by model.installing.collectAsStateWithLifecycle()
     val asset = remember(task.file) { task.asset() }
     val percent = task.percent.coerceIn(0, 100)
-    val fraction by animateFloatAsState(percent / 100f, label = "download progress")
+    val fraction = animateFloatAsState(percent / 100f, tween(140, easing = LinearEasing), label = "download progress")
     Card {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StoreTransferIcon(if (task.state == "ready") 1f else fraction, task.state == "ready")
+            StoreTransferIcon({ if (task.state == "ready") 1f else fraction.value }, task.state == "ready")
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 TextLine(asset.name, 17, bold = true)
                 Hint("${task.source.address()} · ${task.tag}")
@@ -311,10 +404,12 @@ private fun TaskCard(model: StoreModel, task: Transfer, source: Source, privileg
                 }
             }
         } else {
-            Box(Modifier.fillMaxWidth().height(6.dp).background(p.track, RoundedCornerShape(4.dp))
+            Canvas(Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp))
                 .semantics { progressBarRangeInfo = ProgressBarRangeInfo(percent / 100f, 0f..1f) }) {
-                Box(Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).fillMaxHeight()
-                    .background(p.accent, RoundedCornerShape(4.dp)))
+                drawRect(p.track)
+                val width = size.width * fraction.value.coerceIn(0f, 1f)
+                if (width > 0f) drawRoundRect(p.accent, size = Size(width, size.height),
+                    cornerRadius = CornerRadius(size.height / 2))
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Hint("$percent%")

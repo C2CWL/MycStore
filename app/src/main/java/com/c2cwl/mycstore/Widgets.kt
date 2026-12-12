@@ -1,6 +1,5 @@
 package com.c2cwl.mycstore
 
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -73,7 +72,7 @@ val colors = staticCompositionLocalOf<Palette> { error("No palette") }
 @Composable fun Hint(text: String) = TextLine(text, 14, colors.current.muted)
 @Composable fun Card(content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(colors.current.surface)
-        .animateContentSize().padding(17.dp), verticalArrangement = Arrangement.spacedBy(9.dp), content = content)
+        .padding(17.dp), verticalArrangement = Arrangement.spacedBy(9.dp), content = content)
 }
 @Composable fun Button(label: String, modifier: Modifier = Modifier, danger: Boolean = false,
                        active: Boolean = false, click: () -> Unit) {

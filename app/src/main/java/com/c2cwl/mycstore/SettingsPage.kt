@@ -4,9 +4,34 @@ import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.*
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.datastore.preferences.core.Preferences
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
@@ -16,7 +41,7 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
     val vault by model.vaultInfo.collectAsStateWithLifecycle()
     val pending by model.pending.collectAsStateWithLifecycle()
     val permission = rememberLauncherForActivityResult(RequestPermission()) {
-        if (!it) model.message.value = p.t("通知未授权，仍可在首页查看", "Notifications denied · check Home")
+        if (!it) model.message.value = p.t("通知未授权，仍可在下载页查看", "Notifications denied · check Downloads")
     }
     val create = rememberLauncherForActivityResult(CreateDocument("application/json")) { uri ->
         if (uri != null) model.transfer(true, uri)
@@ -24,60 +49,265 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
     val open = rememberLauncherForActivityResult(OpenDocument()) { uri ->
         if (uri != null) model.transfer(false, uri)
     }
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Card {
+
+    Column(verticalArrangement = Arrangement.spacedBy(22.dp)) {
+        SettingsGroup(p.t("外观", "Appearance")) {
             val system = p.t("跟随系统", "System")
-            val mode = prefs[theme] ?: 0
-            val lang = prefs[language] ?: 0
-            Button(p.t("主题", "Theme") + " · " + listOf(system, p.t("浅色", "Light"), p.t("深色", "Dark"))[mode]) { model.setting(theme, (mode+1)%3) }
-            Button(p.t("语言", "Language") + " · " + listOf(system, "简体中文", "English")[lang]) { model.setting(language, (lang+1)%3) }
-            val auto = prefs[automatic] == true
-            Button((if (auto) "✓ " else "") + p.t("每 12 小时检查", "Check every 12 hours"), active = auto) { model.setting(automatic, !auto) }
-            if (Build.VERSION.SDK_INT >= 33) Button(p.t("允许通知", "Allow notifications")) { permission.launch(Manifest.permission.POST_NOTIFICATIONS) }
-            val enabled = prefs[shizuku] == true
-            Button((if (enabled) "✓ " else "") + p.t("显示 Shizuku 安装按钮", "Show Shizuku installer"), active = enabled) { model.setting(shizuku, !enabled) }
-            Hint(p.t("仅点确认时直接安装，不会后台安装。", "Direct install only on explicit confirmation. No unattended installs."))
+            SettingChoice(
+                p.t("主题", "Theme"),
+                listOf(system, p.t("浅色", "Light"), p.t("深色", "Dark")),
+                prefs[theme] ?: 0
+            ) { model.setting(theme, it) }
+            SettingsDivider()
+            SettingChoice(
+                p.t("语言", "Language"),
+                listOf(system, "简体中文", "English"),
+                prefs[language] ?: 0
+            ) { model.setting(language, it) }
         }
-        Card {
-            var token by remember { mutableStateOf("") }
-            TextLine("GitHub" + if (vault.first) " ✓" else "", bold = true)
-            Hint(p.t("剩余额度", "Remaining") + " · ${prefs[quota] ?: "—"}" + (prefs[resetAt]?.takeIf { it > 0 }?.let { " → ${date(it)}" } ?: ""))
-            Field(p.t("只读令牌 · 仅发给 api.github.com", "Read-only token · api.github.com only"), token, true) { token = it }
-            if (token.isNotBlank()) Button(p.t("加密保存", "Encrypt & save")) { model.token(token.trim()); token = "" }
-            if (vault.first) Button(p.t("清除令牌", "Clear token"), danger = true) { model.token("") }
-        }
-        Card {
-            TextLine(p.t("备份与恢复", "Backup & restore"), bold = true)
-            Hint(p.t("明文 JSON 包含私有仓库名称、源地址与忽略项，不含凭据和信任记录。恢复仅新增。", "Plain JSON includes private repo names, URLs and ignored tags. No credentials or trust. Restore adds only."))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(p.t("导出", "Export")) { create.launch("MycStore.json") }
-                Button(p.t("导入", "Import")) { open.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }
+
+        SettingsGroup(p.t("更新与安装", "Updates & installation")) {
+            SettingsToggle(
+                p.t("自动检查更新", "Check for updates automatically"),
+                p.t("每 12 小时联网检查订阅。", "Check subscriptions online every 12 hours."),
+                prefs[automatic] == true
+            ) { model.setting(automatic, it) }
+            if (Build.VERSION.SDK_INT >= 33) {
+                SettingsDivider()
+                SettingsContent {
+                    TextLine(p.t("下载通知", "Download notifications"), bold = true)
+                    Hint(p.t("在通知栏查看下载进度，也可以回到下载页查看。", "See progress in notifications or return to Downloads."))
+                    Button(p.t("允许通知", "Allow notifications")) {
+                        permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
             }
-            var url by remember { mutableStateOf("") }
-            var user by remember { mutableStateOf("") }
-            var pass by remember { mutableStateOf("") }
-            var confirm by remember(vault.second) { mutableStateOf(false) }
-            Field(p.t("WebDAV · HTTPS 文件地址", "WebDAV · HTTPS file URL"), url) { url = it }
+            SettingsDivider()
+            SettingsToggle(
+                p.t("显示 Shizuku 安装按钮", "Show Shizuku installer"),
+                p.t("只有你确认后才直接安装，不会后台安装。", "Installs directly only after you confirm. No unattended installs."),
+                prefs[shizuku] == true
+            ) { model.setting(shizuku, it) }
+        }
+
+        GitHubSettings(model, prefs, vault.first)
+        SettingsGroup(p.t("备份与恢复", "Backup & restore")) {
+            SettingsContent {
+                TextLine(p.t("本地文件", "Local file"), bold = true)
+                Hint(p.t(
+                    "明文 JSON 包含私有仓库名称、来源地址和忽略项，不含凭据和信任记录。恢复只新增来源。",
+                    "Plain JSON includes private repository names, source addresses and ignored tags, but no credentials or trust records. Restore only adds sources."
+                ))
+                SettingsActions {
+                    Button(p.t("导出文件", "Export file")) { create.launch("MycStore.json") }
+                    Button(p.t("导入文件", "Import file")) { open.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }
+                }
+            }
+            SettingsDivider()
+            WebDavSettings(model, vault.second)
+            pending?.let { rows ->
+                SettingsDivider()
+                SettingsContent {
+                    TextLine(p.t("核对恢复内容", "Review sources to restore"), bold = true)
+                    Hint(p.t("${rows.size} 个来源待确认。启用自动检查后，MycStore 会访问这些来源。",
+                        "Review ${rows.size} sources. If automatic checks are enabled, MycStore will contact them."))
+                    if (rows.isNotEmpty()) SelectionContainer {
+                        Column(Modifier.fillMaxWidth().heightIn(max = 220.dp).clip(RoundedCornerShape(14.dp))
+                            .background(p.paper).verticalScroll(rememberScrollState()).padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for (source in rows) Hint(source.key)
+                        }
+                    }
+                    SettingsActions {
+                        Button(p.t("确认合并", "Confirm merge"), active = true) { model.merge(rows) }
+                        Button(p.t("取消", "Cancel")) { model.pending.value = null }
+                    }
+                }
+            }
+        }
+
+        SettingsGroup(p.t("关于", "About")) {
+            SettingsContent {
+                TextLine("MycStore", bold = true)
+                Hint("${BuildConfig.VERSION_NAME} · AGPL-3.0-only")
+            }
+        }
+    }
+}
+
+@Composable
+private fun GitHubSettings(model: StoreModel, prefs: Preferences, configured: Boolean) {
+    val p = colors.current
+    var editing by remember { mutableStateOf(false) }
+    var token by remember { mutableStateOf("") }
+    var clearing by remember(configured) { mutableStateOf(false) }
+    SettingsGroup(p.t("来源凭据", "Source credentials")) {
+        SettingsContent {
+            TextLine("GitHub", bold = true)
+            Hint(if (configured) p.t("已保存令牌", "Token saved") else p.t("未配置令牌", "No token configured"))
+            Hint(p.t("剩余额度", "Remaining requests") + " · ${prefs[quota] ?: "—"}" +
+                (prefs[resetAt]?.takeIf { it > 0 }?.let { " · ${p.t("重置", "Resets")} ${date(it)}" } ?: ""))
+            if (editing) {
+                Field(p.t("只读令牌 · 仅发给 api.github.com", "Read-only token · api.github.com only"), token, true) { token = it }
+                SettingsActions {
+                    if (token.isNotBlank()) Button(p.t("加密保存", "Encrypt & save"), active = true) {
+                        model.token(token.trim())
+                        token = ""
+                    }
+                    Button(p.t("收起", "Close")) { token = ""; editing = false }
+                }
+            } else {
+                SettingsActions {
+                    Button(if (configured) p.t("更换令牌", "Replace token") else p.t("添加令牌", "Add token")) {
+                        clearing = false
+                        editing = true
+                    }
+                    if (configured) Button(if (clearing) p.t("确认清除", "Confirm clear") else p.t("清除令牌", "Clear token"), danger = clearing) {
+                        if (clearing) model.token("")
+                        clearing = !clearing
+                    }
+                    if (clearing) Button(p.t("保留令牌", "Keep token")) { clearing = false }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WebDavSettings(model: StoreModel, endpoint: String) {
+    val p = colors.current
+    var editing by remember { mutableStateOf(false) }
+    var url by remember { mutableStateOf("") }
+    var user by remember { mutableStateOf("") }
+    var pass by remember { mutableStateOf("") }
+    var confirmUpload by remember(endpoint) { mutableStateOf(false) }
+    var confirmClear by remember(endpoint) { mutableStateOf(false) }
+    val configured = endpoint.isNotEmpty()
+    SettingsContent {
+        TextLine("WebDAV", bold = true)
+        Hint(if (configured) p.t("已保存地址", "Saved address") else p.t("未配置远程备份", "Remote backup not configured"))
+        if (configured) SelectionContainer { Hint(endpoint) }
+        if (editing) {
+            Field(p.t("HTTPS 文件地址", "HTTPS file URL"), url) { url = it }
             Field(p.t("用户名", "Username"), user) { user = it }
             Field(p.t("应用密码", "App password"), pass, true) { pass = it }
-            if (url.isNotBlank()) Button(p.t("加密保存 WebDAV", "Encrypt & save WebDAV")) {
-                model.server(url.trim(), user, pass); url = ""; user = ""; pass = ""
-            }
-            if (vault.second.isNotEmpty()) {
-                Hint(vault.second)
-                Button(if (confirm) p.t("确认上传并覆盖远端文件", "Confirm upload & replace remote file") else p.t("上传备份", "Upload backup"), danger = confirm) {
-                    if (confirm) model.transfer(true)
-                    confirm = !confirm
+            SettingsActions {
+                if (url.isNotBlank()) Button(p.t("加密保存", "Encrypt & save"), active = true) {
+                    model.server(url.trim(), user, pass)
+                    url = ""; user = ""; pass = ""
                 }
-                Button(p.t("从 WebDAV 恢复", "Restore from WebDAV")) { model.transfer(false) }
-                Button(p.t("清除 WebDAV", "Clear WebDAV"), danger = true) { model.server("", "", "") }
+                Button(p.t("收起", "Close")) { url = ""; user = ""; pass = ""; editing = false }
             }
-            pending?.let { rows ->
-                Hint(rows.joinToString("\n") { it.key })
-                Button(p.t("确认合并，启用定时检查后会访问这些来源", "Merge · periodic checks will contact these sources")) { model.merge(rows) }
-                Button(p.t("取消", "Cancel")) { model.pending.value = null }
+        } else {
+            SettingsActions {
+                Button(if (configured) p.t("编辑连接", "Edit connection") else p.t("添加连接", "Add connection")) {
+                    confirmUpload = false
+                    confirmClear = false
+                    editing = true
+                }
+                if (configured && !confirmUpload && !confirmClear) {
+                    Button(p.t("上传备份", "Upload backup")) { confirmUpload = true }
+                    Button(p.t("恢复备份", "Restore backup")) { model.transfer(false) }
+                    Button(p.t("清除连接", "Clear connection")) { confirmClear = true }
+                }
+            }
+            if (confirmUpload) {
+                TextLine(p.t("上传明文备份会覆盖远端文件。", "Uploading the plain backup replaces the remote file."), 14, p.danger)
+                SettingsActions {
+                    Button(p.t("确认上传并覆盖", "Confirm upload & replace"), danger = true) {
+                        model.transfer(true)
+                        confirmUpload = false
+                    }
+                    Button(p.t("取消", "Cancel")) { confirmUpload = false }
+                }
+            }
+            if (confirmClear) {
+                Hint(p.t("只清除本机保存的连接，不删除远端文件。", "This clears the saved connection on this device, not the remote file."))
+                SettingsActions {
+                    Button(p.t("确认清除连接", "Confirm clear connection"), danger = true) {
+                        model.server("", "", "")
+                        confirmClear = false
+                    }
+                    Button(p.t("取消", "Cancel")) { confirmClear = false }
+                }
             }
         }
-        Hint("MycStore · ${BuildConfig.VERSION_NAME} · AGPL-3.0-only")
+    }
+}
+
+@Composable
+private fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> Unit) {
+    val p = colors.current
+    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        BasicText(title, Modifier.padding(start = 4.dp).semantics { heading() },
+            style = TextStyle(color = p.muted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(23.dp)).background(p.surface), content = content)
+    }
+}
+
+@Composable
+private fun SettingsContent(content: @Composable ColumnScope.() -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp), content = content)
+}
+
+@Composable
+private fun SettingsDivider() {
+    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(1.dp).background(colors.current.hairline))
+}
+
+@Composable
+private fun SettingsActions(content: @Composable FlowRowScope.() -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp), content = content)
+}
+
+@Composable
+private fun SettingChoice(title: String, choices: List<String>, value: Int, onChange: (Int) -> Unit) {
+    val p = colors.current
+    val selected = value.takeIf { it in choices.indices } ?: 0
+    SettingsContent {
+        TextLine(title, bold = true)
+        Row(Modifier.fillMaxWidth().background(p.paper, RoundedCornerShape(16.dp))
+            .padding(3.dp).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            choices.forEachIndexed { index, label ->
+                val checked = index == selected
+                val fill by animateColorAsState(if (checked) p.accent.copy(alpha = .14f) else Color.Transparent,
+                    tween(160), label = "setting selection")
+                Box(Modifier.weight(1f).clip(RoundedCornerShape(13.dp)).background(fill)
+                    .selectable(checked, role = Role.RadioButton) { if (!checked) onChange(index) }
+                    .heightIn(min = 48.dp).padding(vertical = 6.dp, horizontal = 3.dp),
+                    contentAlignment = Alignment.Center) {
+                    BasicText(label, style = TextStyle(color = if (checked) p.accent else p.muted,
+                        textAlign = TextAlign.Center, fontSize = 13.sp,
+                        fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsToggle(title: String, description: String, enabled: Boolean, change: (Boolean) -> Unit) {
+    val p = colors.current
+    val position by animateFloatAsState(if (enabled) 1f else 0f, tween(170), label = "setting knob")
+    val fill by animateColorAsState(if (enabled) p.accent else p.track, tween(170), label = "setting switch")
+    Row(
+        Modifier.fillMaxWidth().toggleable(enabled, role = Role.Switch, onValueChange = change)
+            .heightIn(min = 58.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Column(Modifier.weight(1f)) {
+            TextLine(title, bold = true)
+            Hint(description)
+        }
+        Canvas(Modifier.size(48.dp, 28.dp).background(fill, RoundedCornerShape(14.dp))) {
+            val radius = 10.dp.toPx()
+            val margin = 4.dp.toPx()
+            val start = margin + radius
+            val center = Offset(start + (size.width - 2 * start) * position.coerceIn(0f, 1f), size.height / 2)
+            drawCircle(if (enabled) p.surface else p.ink, radius = radius, center = center)
+        }
     }
 }
