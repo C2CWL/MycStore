@@ -1,0 +1,50 @@
+name: Android
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Test core
+        working-directory: native
+        run: cargo test --locked
+      - name: Build Rust libraries
+        run: |
+          sdkmanager 'ndk;28.2.13676358'
+          ndk="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          build() {
+            local target=$1 abi=$2 clang=$3
+            rustup target add "$target"
+            local key="CARGO_TARGET_${target^^}_LINKER"
+            env "${key//-/_}=$ndk/${clang}26-clang" cargo build --manifest-path native/Cargo.toml --locked --release --target "$target"
+            install -Dm644 "native/target/$target/release/libmycstore.so" "app/build/rustJni/$abi/libmycstore.so"
+          }
+          build aarch64-linux-android arm64-v8a aarch64-linux-android
+          build armv7-linux-androideabi armeabi-v7a armv7a-linux-androideabi
+          build x86_64-linux-android x86_64 x86_64-linux-android
+      - name: Build and check JNI packaging
+        run: |
+          ./gradlew :app:assembleDebug
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            unzip -t app/build/outputs/apk/debug/app-debug.apk "lib/$abi/libmycstore.so"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MycStore-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
