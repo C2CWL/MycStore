@@ -49,7 +49,11 @@ class ParallelPayloadTest {
         val latch = CountDownLatch(3)
         val starts = Collections.synchronizedList(mutableListOf<Long>())
         val percent = mutableListOf<Int>()
-        assertTrue(parallelPayload(dir, target, total, { percent.add(it) }) { first, last, tag ->
+        val raw = mutableListOf<Long>()
+        assertTrue(parallelPayload(dir, target, total, { percent.add(it) }, { n, full ->
+            assertEquals(total, full)
+            raw += n
+        }) { first, last, tag ->
             if (last > 0) {
                 assertEquals("\"V1\"", tag)
                 starts += first
@@ -64,6 +68,8 @@ class ParallelPayloadTest {
         assertTrue(bytes.indices.all { i -> bytes[i] == (i % 251).toByte() })
         assertTrue(percent.zipWithNext().all { (a, b) -> b >= a })
         assertEquals(100, percent.last())
+        assertTrue(raw.zipWithNext().all { (a, b) -> b >= a })
+        assertEquals(total, raw.last())
         assertFalse(dir.exists())
     }
 

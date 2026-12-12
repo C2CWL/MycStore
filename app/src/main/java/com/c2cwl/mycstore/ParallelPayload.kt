@@ -41,6 +41,7 @@ internal suspend fun parallelPayload(
     target: File,
     total: Long,
     progress: suspend (Int) -> Unit,
+    bytesProgress: (Long, Long) -> Unit = { _, _ -> },
     open: suspend (first: Long, last: Long, validator: String) -> HttpURLConnection
 ): Boolean {
     if (total !in MIN_PARALLEL_BYTES..MAX_BYTES) return false
@@ -83,10 +84,12 @@ internal suspend fun parallelPayload(
     var lastUpdate = 0L
     suspend fun update(index: Int = -1, bytes: Long = 0L) = gate.withLock {
         if (index >= 0) have[index] += bytes
-        val next = (have.sum() * 100 / total).toInt().coerceAtMost(99)
+        val received = have.sum()
+        val next = (received * 100 / total).toInt().coerceAtMost(99)
         val now = System.nanoTime()
         if (next != percent || now - lastUpdate >= 1_000_000_000L) {
             progress(next)
+            bytesProgress(received, total)
             percent = next
             lastUpdate = now
         }
@@ -145,6 +148,7 @@ internal suspend fun parallelPayload(
         if (joined.length() != total || !joined.renameTo(target)) throw IOException("segment commit")
         dir.deleteRecursively()
         progress(100)
+        bytesProgress(total, total)
     } finally { joined.delete() }
     return true
 }

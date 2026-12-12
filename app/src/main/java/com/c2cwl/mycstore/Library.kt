@@ -31,7 +31,7 @@ import java.util.Date
 fun date(time: Long): String = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(time))
 
 @Composable
-fun Library(model: StoreModel, shortcut: String?) {
+fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = null) {
     val prefs by model.prefs.collectAsStateWithLifecycle(emptyPreferences())
     val sources by model.sources.collectAsStateWithLifecycle(emptyList())
     val hints = remember(sources) { sources.filter { source ->
@@ -53,6 +53,12 @@ fun Library(model: StoreModel, shortcut: String?) {
     }) }
     var downloadFilter by rememberSaveable { mutableIntStateOf(0) }
     val pageState = rememberSaveableStateHolder()
+    LaunchedEffect(openDownloadsRequest) {
+        if (openDownloadsRequest != null) {
+            downloadFilter = 0
+            tab = 4
+        }
+    }
     BackHandler(tab != 0) { tab = 0 }
     LifecycleResumeEffect(model) {
         model.epoch.value++

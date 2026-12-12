@@ -78,8 +78,13 @@ fun inspect(context: Context, task: Transfer, source: Source): Pair<Identity, St
 
 val downloadSlots = Semaphore(2)
 
-suspend fun download(context: Context, task: Transfer, progress: suspend (Int) -> Unit) = downloadSlots.withPermit {
+suspend fun download(
+    context: Context, task: Transfer,
+    begin: (Long) -> Unit, bytes: (Long, Long) -> Unit,
+    progress: suspend (Int) -> Unit
+) = downloadSlots.withPermit {
     val asset = task.asset()
+    begin(asset.size)
     val github = task.source.startsWith("GitHub|")
     val address = if (github) "https://api.github.com/repos/${task.source.address()}/releases/assets/${asset.id}" else asset.url
     val network = Network(context)
@@ -87,12 +92,12 @@ suspend fun download(context: Context, task: Transfer, progress: suspend (Int) -
     val partial = task.partial(context)
     val parts = task.parts(context)
     if (!target.isFile && partial.length() == 0L && asset.size in MIN_PARALLEL_BYTES..MAX_BYTES) {
-        if (parallelPayload(parts, target, asset.size, progress) { first, last, tag ->
+        if (parallelPayload(parts, target, asset.size, progress, bytes) { first, last, tag ->
                 network.open(address, github, true, first, tag, last)
             }) return@withPermit
     }
     parts.deleteRecursively()
-    transferPayload(partial, task.validator(context), target, asset, progress) { offset, tag ->
+    transferPayload(partial, task.validator(context), target, asset, progress, bytes) { offset, tag ->
         network.open(address, github, true, offset, tag)
     }
 }

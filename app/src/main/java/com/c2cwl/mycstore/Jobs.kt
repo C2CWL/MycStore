@@ -125,12 +125,19 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
         var percent = task.percent
         suspend fun update(state: String, error: String = "") = dao.progress(id, state, percent, error, now()) > 0
         if (dao.claim(id, now()) == 0) return Result.success()
+        val started = dao.task(id)?.takeIf { it.state == "running" } ?: return Result.success()
+        val progressNotice = try {
+            DownloadNotice.create(ctx, started, this.id)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { null }
         return try {
-            download(ctx, task) {
+            download(ctx, task, { total -> progressNotice?.update(0, total, preparing = true) },
+                { received, total -> progressNotice?.update(received, total) }) {
                 percent = it
                 if (!update("running")) throw PausedTransfer()
             }
             currentCoroutineContext().ensureActive()
+            progressNotice?.verifying()
             val source = dao.source(task.source) ?: throw Problem("package")
             if (source.ignored == task.tag) throw Problem("ignored")
             val (info, sha) = inspect(ctx, task, source)
@@ -151,6 +158,7 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
             if (!update(if (retry) "retry" else "failed", e.reason())) Result.success()
             else if (retry) Result.retry() else Result.failure()
         } finally {
+            progressNotice?.close()
             withContext(NonCancellable) { if (dao.task(id) == null) task.cleanup(ctx) }
         }
     }

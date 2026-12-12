@@ -22,6 +22,7 @@ internal suspend fun transferPayload(
     target: File,
     asset: Asset,
     progress: suspend (Int) -> Unit,
+    bytes: (Long, Long) -> Unit = { _, _ -> },
     open: suspend (offset: Long, validator: String) -> HttpURLConnection
 ) {
     if (asset.size !in 0..MAX_BYTES) throw Problem("size")
@@ -29,6 +30,7 @@ internal suspend fun transferPayload(
         // The complete body was already moved into place before the worker stopped.
         // The caller still checks its hash, length, package and signing certificate.
         progress(100)
+        bytes(target.length(), target.length())
         return
     }
     val folder = requireNotNull(partial.parentFile)
@@ -60,13 +62,14 @@ internal suspend fun transferPayload(
             if (size !in 1..MAX_BYTES || (!append && length >= 0 && size != length)) throw Problem("size")
             if (folder.usableSpace < size - offset) throw Problem("space")
             progress((offset * 100 / size).toInt())
+            bytes(offset, size)
             FileOutputStream(partial, append).use { output ->
                 if (!append) {
                     // Persist truncation before associating these bytes with a new representation.
                     output.fd.sync()
                     checkpoint(metadata, size, etag)
                 }
-                conn.inputStream.use { input -> stream(input, output, offset, size, progress) }
+                conn.inputStream.use { input -> stream(input, output, offset, size, { received -> bytes(received, size) }, progress) }
                 output.fd.sync()
             }
             if (!partial.renameTo(target)) throw IOException("commit")

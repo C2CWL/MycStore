@@ -51,14 +51,16 @@ class TransferPayloadTest {
         assertFalse(target.exists())
 
         val progress = mutableListOf<Int>()
+        val bytes = mutableListOf<Pair<Long, Long>>()
         val resumed = Response(206, 3, "\"v1\"", "bytes 3-5/6") { "def".byteInputStream() }
-        transferPayload(partial, metadata, target, asset, { progress.add(it) }) { offset, tag ->
+        transferPayload(partial, metadata, target, asset, { progress.add(it) }, { n, total -> bytes += n to total }) { offset, tag ->
             assertEquals(3L, offset)
             assertEquals("\"v1\"", tag)
             resumed
         }
         assertTrue(resumed.closed)
         assertEquals(listOf(50, 100), progress)
+        assertEquals(listOf(3L to 6L, 6L to 6L), bytes)
         assertEquals("abcdef", target.readText())
         assertFalse(partial.exists())
         assertFalse(metadata.exists())

@@ -47,7 +47,7 @@ fun canAppend(status: Int, offset: Long, size: Long, range: String?, previous: S
         (!strong(previous) || previous == current)
 
 suspend fun stream(input: InputStream, output: OutputStream, offset: Long, size: Long,
-                   progress: suspend (Int) -> Unit) {
+                   bytes: (Long) -> Unit = {}, progress: suspend (Int) -> Unit) {
     if (size !in 1..MAX_BYTES || offset !in 0 until size) throw Problem("size")
     val buffer = ByteArray(65536)
     var total = offset
@@ -64,6 +64,7 @@ suspend fun stream(input: InputStream, output: OutputStream, offset: Long, size:
         val time = System.nanoTime()
         if (percent != last || time - lastUpdate >= 1_000_000_000L) {
             progress(percent)
+            bytes(total)
             last = percent
             lastUpdate = time
         }

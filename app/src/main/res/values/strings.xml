@@ -2,4 +2,10 @@
     <color name="brand">#1759C7</color>
     <string name="discover">Discover</string>
     <string name="apps">My apps</string>
+    <string name="download_channel">APK downloads</string>
+    <string name="download_preparing">Preparing download…</string>
+    <string name="download_verifying">Verifying APK…</string>
+    <string name="download_pause">Pause</string>
+    <string name="download_bytes">%1$s / %2$s · %3$d%%</string>
+    <string name="download_bytes_unknown">%1$s downloaded</string>
 </resources>
