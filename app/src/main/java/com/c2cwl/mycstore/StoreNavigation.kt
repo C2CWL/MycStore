@@ -2,7 +2,9 @@ package com.c2cwl.mycstore
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -28,22 +30,22 @@ import androidx.compose.ui.unit.sp
 
 @Composable
 internal fun StoreHeading(title: String, subtitle: String) {
-    Column(Modifier.padding(top = 7.dp, bottom = 1.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-        TextLine(title, 34, bold = true)
+    Column(Modifier.semantics { heading() }, verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        TextLine(title, 31, bold = true)
         Hint(subtitle)
     }
 }
 
 @Composable
-internal fun StoreStat(value: Int, label: String, modifier: Modifier, click: () -> Unit) {
+internal fun StoreStat(value: Int, label: String, icon: Int, modifier: Modifier, click: () -> Unit) {
     val p = colors.current
     Column(
-        modifier.clip(RoundedCornerShape(17.dp)).background(p.paper)
-            .clickable(role = Role.Button, onClick = click).padding(horizontal = 9.dp, vertical = 10.dp),
+        modifier.press(click).panel(20).padding(horizontal = 9.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        TextLine(value.toString(), 23, p.accent, bold = true)
+        IconBlock(icon)
+        TextLine(value.toString(), 23, bold = true)
         BasicText(label, style = TextStyle(color = p.muted, fontSize = 12.sp, textAlign = TextAlign.Center))
     }
 }
@@ -51,25 +53,19 @@ internal fun StoreStat(value: Int, label: String, modifier: Modifier, click: () 
 @Composable
 internal fun StoreNavigation(labels: List<String>, current: Int, select: (Int) -> Unit) {
     val p = colors.current
-    Column(Modifier.fillMaxWidth().background(p.surface)) {
-        Box(Modifier.fillMaxWidth().height(1.dp).background(p.hairline))
+    Box(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, bottom = 14.dp).panel(30)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 6.dp).selectableGroup()) {
             for (tab in listOf(0, 1, 2, 4, 3)) {
                 val selected = tab == current
-                val ink = if (selected) p.accent else p.muted
+                val ink = if (selected) p.tintInk else p.muted
                 Column(
-                    Modifier.weight(1f).heightIn(min = 49.dp).clip(RoundedCornerShape(15.dp))
+                    Modifier.weight(1f).heightIn(min = 54.dp).clip(RoundedCornerShape(24.dp))
+                        .background(if (selected) p.tint else Color.Transparent)
                         .selectable(selected, role = Role.Tab) { select(tab) }.padding(vertical = 3.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
-                    Box(
-                        Modifier.size(48.dp, 28.dp).background(
-                            if (selected) p.accent.copy(alpha = .12f) else Color.Transparent,
-                            RoundedCornerShape(15.dp)
-                        ),
-                        contentAlignment = Alignment.Center
-                    ) { StoreIcon(tab, ink, Modifier.size(20.dp)) }
+                    StoreIcon(tab, ink, Modifier.size(22.dp))
                     BasicText(labels[tab], style = TextStyle(color = ink, fontSize = 11.sp,
                         textAlign = TextAlign.Center, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal))
                 }
@@ -82,19 +78,33 @@ internal fun StoreNavigation(labels: List<String>, current: Int, select: (Int) -
 internal fun StoreFilter(label: String, selected: Boolean, click: () -> Unit) {
     val p = colors.current
     Box(
-        Modifier.clip(RoundedCornerShape(20.dp))
-            .background(if (selected) p.accent.copy(alpha = .13f) else p.surface)
+        Modifier.clip(RoundedCornerShape(24.dp))
+            .border(1.dp, if (selected) p.tint else p.hairline, RoundedCornerShape(24.dp))
+            .background(if (selected) p.tint else p.surface)
             .selectable(selected, role = Role.Tab, onClick = click)
-            .heightIn(min = 48.dp).padding(horizontal = 14.dp), contentAlignment = Alignment.Center
-    ) { TextLine(label, 14, if (selected) p.accent else p.muted, bold = selected) }
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp).padding(horizontal = 14.dp), contentAlignment = Alignment.Center
+    ) { TextLine(label, 13, if (selected) p.tintInk else p.muted, bold = selected) }
 }
 
 @Composable
 internal fun StoreStatus(label: String, danger: Boolean) {
+    Chip(label, if (danger) Tone.Bad else Tone.Accent)
+}
+
+@Composable
+internal fun IconBlock(icon: Int) {
     val p = colors.current
-    val ink = if (danger) p.danger else p.accent
-    Box(Modifier.background(ink.copy(alpha = .12f), RoundedCornerShape(8.dp))
-        .padding(horizontal = 9.dp, vertical = 2.dp)) { TextLine(label, 12, ink, bold = true) }
+    val (bg, ink) = when (icon) {
+        4, 12 -> p.warnBg to p.warn
+        9, 13 -> p.okBg to p.ok
+        1, 14 -> Color(0xFF547AFF).copy(alpha = .15f) to if (p.dark) Color(0xFF9FB6FF) else Color(0xFF3955CA)
+        3 -> Color(0xFF985AFF).copy(alpha = .16f) to if (p.dark) Color(0xFFC6A5FF) else Color(0xFF7042CE)
+        15 -> p.ink to p.surface
+        else -> p.tint to p.tintInk
+    }
+    Box(Modifier.size(32.dp).background(bg, RoundedCornerShape(11.dp)), contentAlignment = Alignment.Center) {
+        StoreIcon(icon, ink, Modifier.size(18.dp))
+    }
 }
 
 @Composable
@@ -110,7 +120,8 @@ internal fun StoreTransferIcon(progress: () -> Float, verified: Boolean) {
             val fraction = progress()
             if (fraction > 0) drawArc(p.accent, -90f, 360f * fraction.coerceIn(0f, 1f), false, topLeft, bounds, style = stroke)
         }
-        StoreIcon(if (verified) 5 else 4, p.accent, Modifier.size(21.dp))
+        if (verified) StoreIcon(5, p.accent, Modifier.size(21.dp))
+        else TextLine("${Math.round(progress() * 100)}%", 11, p.tintInk, true)
     }
 }
 
@@ -144,6 +155,47 @@ internal fun StoreIcon(kind: Int, color: Color, modifier: Modifier) {
                     drawLine(color, at(x + 2, y), at(21, y), stroke.width, StrokeCap.Round)
                     drawCircle(color, 2 * u, at(x, y), style = stroke)
                 }
+            }
+            6 -> line(5 to 18, 5 to 7, 12 to 13, 19 to 7, 19 to 18)
+            7 -> {
+                line(5 to 12, 19 to 12)
+                line(12 to 5, 12 to 19)
+            }
+            8 -> {
+                drawCircle(color, 7 * u, at(10, 10), style = stroke)
+                line(15 to 15, 21 to 21)
+            }
+            9 -> {
+                line(12 to 3, 21 to 6, 20 to 15, 17 to 19, 12 to 22, 7 to 19, 4 to 15, 3 to 6, 12 to 3)
+                line(8 to 12, 11 to 15, 16 to 10)
+            }
+            10 -> line(15 to 5, 8 to 12, 15 to 19)
+            11 -> {
+                drawArc(color, 210f, 135f, false, at(4, 4), Size(16*u, 16*u), style = stroke)
+                drawArc(color, 30f, 135f, false, at(4, 4), Size(16*u, 16*u), style = stroke)
+                line(20 to 4, 20 to 10, 14 to 10)
+                line(4 to 20, 4 to 14, 10 to 14)
+            }
+            12 -> {
+                line(5 to 17, 7 to 13, 7 to 7, 12 to 3, 17 to 7, 17 to 13, 19 to 17, 5 to 17)
+                line(10 to 20, 14 to 20)
+            }
+            13 -> line(13 to 3, 5 to 14, 11 to 14, 10 to 21, 19 to 10, 13 to 10, 13 to 3)
+            14 -> {
+                drawCircle(color, 9*u, at(12,12), style = stroke)
+                line(3 to 12, 21 to 12)
+                line(12 to 3, 8 to 12, 12 to 21, 16 to 12, 12 to 3)
+            }
+            15 -> {
+                drawCircle(color, 4*u, at(8,16), style = stroke)
+                line(11 to 13, 20 to 4)
+                line(16 to 8, 19 to 11)
+            }
+            16 -> {
+                line(3 to 3, 10 to 3, 10 to 10, 3 to 10, 3 to 3)
+                line(14 to 3, 21 to 3, 21 to 10, 14 to 10, 14 to 3)
+                line(3 to 14, 10 to 14, 10 to 21, 3 to 21, 3 to 14)
+                line(14 to 21, 14 to 15, 18 to 15, 18 to 19, 21 to 19)
             }
             5 -> line(5 to 12, 10 to 17, 19 to 8)
             else -> {

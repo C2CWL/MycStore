@@ -2,6 +2,12 @@ package com.c2cwl.mycstore
 
 import android.text.format.Formatter
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -85,23 +91,18 @@ internal fun FdroidDiscovery(
     val visiblePage = page.coerceIn(0, totalPages - 1)
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Card {
-            Heading(p.t("F-Droid 仓库目录", "F-Droid catalogs"))
-            Hint(p.t("浏览已同步的目录。本页只搜索本机缓存，不会向仓库发送搜索内容。",
-                "Browse synced catalogs. Searches run locally and are never sent to repositories."))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(p.t("管理仓库", "Manage repositories"), active = true) { showRepos = true }
-                if (repoId.isNotEmpty() || category.isNotEmpty() || query.isNotBlank()) {
-                    Button(p.t("清除筛选", "Clear filters")) { query = ""; category = ""; repoId = ""; page = 0 }
-                }
-            }
+        Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Field(p.t("搜索名称、包名或关键词", "Search name, package or keywords"), query, search = true) { query = it.take(160); page = 0 }
+            Hint(p.t("只搜索本机缓存，不会向仓库发送搜索内容。", "Searches run locally and are never sent to repositories."))
             if (state.syncing.isNotEmpty()) Hint(p.t("正在同步仓库，可继续浏览已有结果。", "Syncing repositories. Cached results remain available."))
             if (state.errors.isNotEmpty()) Hint(p.t("有仓库同步失败，已缓存的目录仍可浏览。", "Some repositories failed to sync. Existing catalogs are still available."))
-            Field(p.t("搜索名称、包名或关键词", "Search name, package or keywords"), query) { query = it.take(160); page = 0 }
+            if (repoId.isNotEmpty() || category.isNotEmpty() || query.isNotBlank()) {
+                Button(p.t("清除筛选", "Clear filters")) { query = ""; category = ""; repoId = ""; page = 0 }
+            }
         }
 
-        if (state.repos.size > 1) {
-            LazyRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            LazyRow(Modifier.weight(1f).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 item {
                     StoreFilter(p.t("全部仓库", "All repositories"), repoId.isEmpty()) {
                         repoId = ""; category = ""; page = 0
@@ -112,6 +113,7 @@ internal fun FdroidDiscovery(
                     StoreFilter(repo.name, repoId == repo.id) { repoId = repo.id; category = ""; page = 0 }
                 }
             }
+            Button(p.t("管理仓库", "Manage repositories"), tint = true, icon = 3) { showRepos = true }
         }
         if (categories.isNotEmpty()) {
             Heading(p.t("分类", "Categories"))
@@ -130,8 +132,9 @@ internal fun FdroidDiscovery(
                 items(showCurated.size, key = { showCurated[it].packageName }) { index ->
                     val group = showCurated[index]
                     val app = group.sources.first()
-                    Box(Modifier.width(212.dp)) {
+                    Box(Modifier.width(160.dp)) {
                         Card {
+                            Tile(app.name.ifBlank { group.packageName }, 50)
                             CompactText(app.name.ifBlank { group.packageName }, 16, 2)
                             CompactText(app.summary, 13, 2)
                             Button(p.t("查看来源", "View sources")) { pickedPackage = group.packageName }
@@ -162,14 +165,21 @@ internal fun FdroidDiscovery(
                         val selected = state.selected[group.packageName]
                         val lead = group.sources.firstOrNull { fdroidSourceKey(it.repo.id, it.packageName) == selected }
                             ?: group.sources.first()
-                        Card {
-                            CompactText(lead.name.ifBlank { group.packageName }, 17, 2)
-                            Hint(group.packageName)
-                            if (lead.summary.isNotBlank()) CompactText(lead.summary, 14, 2)
-                            if (group.sources.size > 1) {
-                                StoreStatus(p.t("${group.sources.size} 个来源", "${group.sources.size} sources"), danger = false)
-                            } else Hint(lead.repo.name)
-                            Button(p.t("来源与版本", "Sources & versions")) { pickedPackage = group.packageName }
+                        Row(Modifier.fillMaxWidth().press({ pickedPackage = group.packageName },
+                            p.t("来源与版本", "Sources & versions")).panel().padding(13.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            val name = lead.name.ifBlank { group.packageName }
+                            Tile(name)
+                            Column(Modifier.weight(1f)) {
+                                TextLine(name, 16, bold = true)
+                                Caption(group.packageName)
+                                if (lead.summary.isNotBlank()) CompactText(lead.summary, 13, 2)
+                            }
+                            Column(Modifier.widthIn(max = 112.dp), horizontalAlignment = Alignment.End) {
+                                if (group.sources.size > 1) Chip(p.t("${group.sources.size} 个来源", "${group.sources.size} sources"))
+                                else Badge(lead.repo.name)
+                                TextLine(p.t("来源与版本 ›", "Sources & versions ›"), 12, p.tintInk, true)
+                            }
                         }
                     }
                 }
@@ -218,38 +228,17 @@ private fun RepositoryDialog(
     close: () -> Unit
 ) {
     val p = colors.current
-    var name by remember { mutableStateOf("") }
-    var address by remember { mutableStateOf("") }
-    var fingerprint by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf(false) }
-    var review by remember { mutableStateOf<FdroidRepoInput?>(null) }
-    var invalid by remember { mutableStateOf(false) }
     var removeId by remember { mutableStateOf("") }
     val removeRepo = state.repos.firstOrNull { it.id == removeId && !it.builtIn }
-    val pending = review
-
+    if (editing) {
+        CatalogDialog({ editing = false }) {
+            item { RepositoryForm(add) { editing = false } }
+        }
+        return
+    }
     CatalogDialog(close) {
         when {
-            pending != null -> {
-                item {
-                    Heading(p.t("核对仓库签名指纹", "Review repository fingerprint"))
-                    Hint(p.t("请从仓库维护者的可信渠道独立核对 SHA-256 指纹。确认后只添加此仓库，不会自动同步。",
-                        "Verify this SHA-256 fingerprint independently with the repository maintainer. Confirming adds the repository without syncing it."))
-                }
-                item {
-                    Card {
-                        TextLine(pending.name, 17, bold = true)
-                        SelectionContainer { Hint(pending.url + "\n\n" + pending.fingerprint) }
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(p.t("确认指纹并添加", "Confirm fingerprint & add"), active = true) {
-                                add(pending)
-                                review = null; editing = false; name = ""; address = ""; fingerprint = ""
-                            }
-                            Button(p.t("返回修改", "Edit")) { review = null }
-                        }
-                    }
-                }
-            }
             removeRepo != null -> item {
                 Card {
                     Heading(p.t("移除该仓库？", "Remove this repository?"))
@@ -270,45 +259,75 @@ private fun RepositoryDialog(
                 }
                 items(state.repos.size, key = { state.repos[it].id }) { index ->
                     val repo = state.repos[index]
-                    Card {
-                        TextLine(repo.name, 18, bold = true)
+                    Column(Modifier.fillMaxWidth().background(p.surface2, RoundedCornerShape(20.dp)).padding(15.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        TextLine(repo.name, 17, bold = true)
+                        if (repo.builtIn) Chip(p.t("内置指纹", "Built-in pin"), Tone.Ok)
                         SelectionContainer { Hint(repo.url) }
                         val timestamp = state.timestamps[repo.id]
                         if (timestamp != null && timestamp > 0) Hint(p.t("上次成功同步", "Last successful sync") + " · " + date(timestamp))
                         else Hint(p.t("尚未同步", "Not synced yet"))
-                        if (repo.id in state.syncing) StoreStatus(p.t("正在同步", "Syncing"), danger = false)
+                        if (repo.id in state.syncing) Chip(p.t("正在同步", "Syncing"), Tone.Warn)
                         state.errors[repo.id]?.let { error -> TextLine(catalogError(error), 14, p.danger) }
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (repo.id !in state.syncing) Button(p.t("同步目录", "Sync catalog"), active = true) { sync(repo) }
-                            if (!repo.builtIn && repo.id !in state.syncing) Button(p.t("移除仓库", "Remove repository")) { removeId = repo.id }
+                            if (repo.id !in state.syncing) Button(p.t("同步目录", "Sync catalog"), tint = true, icon = 11) { sync(repo) }
+                            if (!repo.builtIn && repo.id !in state.syncing) Button(p.t("移除仓库", "Remove repository"), danger = true) { removeId = repo.id }
                         }
                     }
                 }
                 item {
                     Card {
                         TextLine(p.t("自定义仓库", "Custom repository"), 17, bold = true)
-                        if (!editing) Button(p.t("添加仓库", "Add repository")) { editing = true }
-                        else {
-                            Field(p.t("仓库名称", "Repository name"), name) { name = it.take(100); invalid = false }
-                            Field(p.t("HTTPS 仓库地址", "HTTPS repository URL"), address) { address = it.take(2048); invalid = false }
-                            Field(p.t("仓库签名证书 SHA-256 指纹", "Repository signing certificate SHA-256 fingerprint"), fingerprint) {
-                                fingerprint = it.take(192); invalid = false
-                            }
-                            if (invalid) TextLine(p.t("请填写名称、无凭据或参数的 HTTPS 地址，以及完整的 SHA-256 指纹。",
-                                "Enter a name, an HTTPS URL with no credentials or parameters, and a full SHA-256 fingerprint."), 14, p.danger)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Button(p.t("核对指纹", "Review fingerprint"), active = true) {
-                                    review = reviewFdroidRepo(name, address, fingerprint)
-                                    invalid = review == null
-                                }
-                                Button(p.t("取消", "Cancel")) { name = ""; address = ""; fingerprint = ""; invalid = false; editing = false }
-                            }
-                        }
+                        Button(p.t("添加仓库", "Add repository"), tint = true, icon = 7) { editing = true }
                     }
                 }
             }
         }
         item { Button(p.t("关闭", "Close"), Modifier.fillMaxWidth(), click = close) }
+    }
+}
+
+@Composable
+internal fun RepositoryForm(add: (FdroidRepoInput) -> Unit, close: () -> Unit) {
+    val p = colors.current
+    var name by remember { mutableStateOf("") }
+    var address by remember { mutableStateOf("") }
+    var fingerprint by remember { mutableStateOf("") }
+    var review by remember { mutableStateOf<FdroidRepoInput?>(null) }
+    var invalid by remember { mutableStateOf(false) }
+    val pending = review
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (pending != null) {
+            Heading(p.t("核对仓库签名指纹", "Review repository fingerprint"))
+            Hint(p.t("请从仓库维护者的可信渠道独立核对 SHA-256 指纹。确认后只添加此仓库，不会自动同步。",
+                "Verify this SHA-256 fingerprint independently with the repository maintainer. Confirming adds the repository without syncing it."))
+            Card {
+                TextLine(pending.name, 17, bold = true)
+                SelectionContainer { Hint(pending.url + "\n\n" + pending.fingerprint) }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(p.t("确认指纹并添加", "Confirm fingerprint & add"), active = true) {
+                        add(pending)
+                        close()
+                    }
+                    Button(p.t("返回修改", "Edit")) { review = null }
+                }
+            }
+        } else {
+            Field(p.t("仓库名称", "Repository name"), name) { name = it.take(100); invalid = false }
+            Field(p.t("HTTPS 仓库地址", "HTTPS repository URL"), address) { address = it.take(2048); invalid = false }
+            Field(p.t("仓库签名证书 SHA-256 指纹", "Repository signing certificate SHA-256 fingerprint"), fingerprint) {
+                fingerprint = it.take(192); invalid = false
+            }
+            if (invalid) TextLine(p.t("请填写名称、无凭据或参数的 HTTPS 地址，以及完整的 SHA-256 指纹。",
+                "Enter a name, an HTTPS URL with no credentials or parameters, and a full SHA-256 fingerprint."), 14, p.danger)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Button(p.t("核对指纹", "Review fingerprint"), active = true) {
+                    review = reviewFdroidRepo(name, address, fingerprint)
+                    invalid = review == null
+                }
+                Button(p.t("取消", "Cancel")) { close() }
+            }
+        }
     }
 }
 
@@ -426,16 +445,24 @@ private fun CatalogAppDialog(
 }
 
 @Composable
-private fun CatalogDialog(back: () -> Unit, content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit) {
+internal fun CatalogDialog(back: () -> Unit, content: androidx.compose.foundation.lazy.LazyListScope.() -> Unit) {
     val p = colors.current
     val maxHeight = (LocalConfiguration.current.screenHeightDp * .84f).coerceAtLeast(200f).dp
     Dialog(onDismissRequest = back, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        LazyColumn(
-            Modifier.fillMaxWidth(.9f).widthIn(max = 600.dp).heightIn(max = maxHeight)
-                .background(p.paper, RoundedCornerShape(24.dp)).padding(horizontal = 15.dp),
-            contentPadding = PaddingValues(vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp), content = content
-        )
+        Box(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.BottomCenter) {
+            Box(Modifier.matchParentSize().clickable(onClick = back).clearAndSetSemantics { })
+            val entrance = remember { Animatable(0f) }
+            LaunchedEffect(Unit) { entrance.animateTo(1f, tween(210)) }
+            Column(Modifier.graphicsLayer { translationY = size.height * (1f - entrance.value) }
+                .widthIn(max = 600.dp).fillMaxWidth().heightIn(max = maxHeight)
+                .clip(RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)).background(p.surface)
+                .navigationBarsPadding().padding(horizontal = 18.dp)) {
+                Box(Modifier.align(Alignment.CenterHorizontally).padding(top = 10.dp)
+                    .size(42.dp, 5.dp).background(p.hairline, RoundedCornerShape(3.dp)))
+                LazyColumn(contentPadding = PaddingValues(vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+            }
+        }
     }
 }
 
@@ -453,7 +480,7 @@ private fun ResultPager(page: Int, pages: Int, go: (Int) -> Unit) {
 
 @Composable
 private fun Heading(title: String) {
-    Box(Modifier.semantics { heading() }) { TextLine(title, 20, bold = true) }
+    Box(Modifier.semantics { heading() }) { TextLine(title, 17, bold = true) }
 }
 
 @Composable

@@ -44,12 +44,20 @@ class InstallerService : IInstaller.Stub() {
     }
 }
 
-suspend fun privilegedInstall(context: Context, file: File) {
-    if (!Shizuku.pingBinder()) throw Problem("service")
-    if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-        Shizuku.requestPermission(410)
-        throw Problem("permission")
+internal enum class ShizukuStatus { Offline, Unauthorized, Authorized }
+
+internal fun shizukuStatus(): ShizukuStatus = try {
+    when {
+        !Shizuku.pingBinder() -> ShizukuStatus.Offline
+        Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED -> ShizukuStatus.Authorized
+        else -> ShizukuStatus.Unauthorized
     }
+} catch (_: RuntimeException) {
+    ShizukuStatus.Offline
+}
+
+suspend fun privilegedInstall(context: Context, file: File) {
+    if (shizukuStatus() != ShizukuStatus.Authorized) throw Problem("permission")
     val args = Shizuku.UserServiceArgs(ComponentName(context, InstallerService::class.java))
         .daemon(false).processNameSuffix("installer").version(1)
     val ready = CompletableDeferred<IInstaller>()
@@ -57,10 +65,14 @@ suspend fun privilegedInstall(context: Context, file: File) {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             ready.complete(IInstaller.Stub.asInterface(binder))
         }
-        override fun onServiceDisconnected(name: ComponentName) { ready.cancel() }
+        override fun onServiceDisconnected(name: ComponentName) { ready.completeExceptionally(Problem("service")) }
     }
     try {
-        Shizuku.bindUserService(args, conn)
+        try {
+            Shizuku.bindUserService(args, conn)
+        } catch (_: RuntimeException) {
+            throw Problem("service")
+        }
         val service = withTimeoutOrNull(15000) { ready.await() } ?: throw Problem("service")
         withContext(Dispatchers.IO) {
             ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use {

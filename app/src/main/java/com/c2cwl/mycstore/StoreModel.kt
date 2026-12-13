@@ -50,7 +50,11 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
         action {
             migrate(app, dao)
             maintain(app)
-            schedule(app, prefs.first()[automatic] == true)
+            val saved = prefs.first()
+            schedule(app, saved[automatic] == true)
+            if (saved[shizuku] == true && saved[installer] == null) app.settings.edit {
+                if (it[installer] == null) it[installer] = "auto"
+            }
         }
         action { readVault() }
     }
@@ -291,8 +295,22 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
                     if (installed(app, info.pkg)?.code == info.code) throw Problem("current")
                     withContext(Dispatchers.Main) {
                         if (activity.isFinishing || activity.isDestroyed) return@withContext
-                        if (privileged && prefs.first()[shizuku] == true) privilegedInstall(app, task.apk(app))
-                        else systemInstall(activity, task.apk(app))
+                        val automaticInstall = privileged && prefs.first()[installer] != "system"
+                        if (automaticInstall && shizukuStatus() == ShizukuStatus.Authorized) {
+                            try {
+                                privilegedInstall(app, task.apk(app))
+                                return@withContext
+                            } catch (e: Problem) {
+                                if (e.reason != "service" && e.reason != "permission") throw e
+                            } catch (_: SecurityException) {
+                                // Permission was revoked between the check and the service call.
+                            } catch (_: android.os.RemoteException) {
+                                // Binder disconnected.
+                            }
+                        }
+                        if (activity.isFinishing || activity.isDestroyed) return@withContext
+                        if (automaticInstall) message.value = "fallback"
+                        systemInstall(activity, task.apk(app))
                     }
                     epoch.update { it + 1 }
                 }
