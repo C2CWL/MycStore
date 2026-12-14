@@ -201,6 +201,7 @@ internal fun FdroidDiscovery(
     if (pickedPackage.isNotEmpty()) {
         val allSources = remember(state.apps, pickedPackage) { state.apps.filter { it.packageName == pickedPackage } }
         CatalogAppDialog(
+            model = model,
             packageName = pickedPackage,
             sources = allSources,
             selected = state.selected[pickedPackage],
@@ -335,6 +336,7 @@ private data class VersionKey(val code: Long, val path: String, val sha256: Stri
 
 @Composable
 private fun CatalogAppDialog(
+    model: StoreModel,
     packageName: String,
     sources: List<FdroidApp>,
     selected: String?,
@@ -347,11 +349,16 @@ private fun CatalogAppDialog(
     var pendingVersion by remember(packageName) { mutableStateOf<VersionKey?>(null) }
     var visibleVersions by remember(packageName, repoId) { mutableIntStateOf(12) }
     val chosen = sources.firstOrNull { it.repo.id == repoId }
-    val pending = pendingVersion?.let { key ->
-        chosen?.versions?.find { it.code == key.code && it.path == key.path && it.sha256 == key.sha256 }
+    val prefs by model.prefs.collectAsStateWithLifecycle(androidx.datastore.preferences.core.emptyPreferences())
+    val subscriptions by model.sources.collectAsStateWithLifecycle(emptyList())
+    val sourceKey = chosen?.let { fdroidSourceKey(it.repo.id, packageName) }
+    val policy = sourceKey?.let { key -> prefs.policyFor(key, subscriptions.firstOrNull { it.key == key }) }
+    val versions = remember(chosen?.versions, policy) {
+        chosen?.versions.orEmpty().filter { policy?.visible(it.preview) == true }
+            .sortedWith(compareByDescending<FdroidVersion> { it.code }.thenBy { it.path })
     }
-    val versions = remember(chosen?.versions) {
-        chosen?.versions.orEmpty().sortedWith(compareByDescending<FdroidVersion> { it.code }.thenBy { it.path })
+    val pending = pendingVersion?.let { key ->
+        versions.find { it.code == key.code && it.path == key.path && it.sha256 == key.sha256 }
     }
     val back: () -> Unit = {
         when {
@@ -424,6 +431,7 @@ private fun CatalogAppDialog(
                 val compatible = fdroidCompatible(version)
                 val context = LocalContext.current
                 Card {
+                    if (version.preview) Chip(p.t("预发布", "Preview"), Tone.Warn)
                     TextLine(version.name.ifBlank { version.code.toString() }, 17, bold = true)
                     Hint(p.t("版本号", "Version code") + " ${version.code} · " + Formatter.formatFileSize(context, version.size))
                     Hint(p.t("Android API", "Android API") + " ${version.minSdk}" +

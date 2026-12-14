@@ -90,6 +90,7 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
                 p.t("按设定间隔联网检查订阅。", "Check subscriptions online at the selected interval."),
                 automaticEnabled(prefs)
             ) { model.setting(automatic, it) }
+            PrereleaseSettings(model, prefs)
             SettingsDivider()
             SettingChoice(11, p.t("检查间隔", "Check interval"),
                 intervalHours.map { p.t("$it 小时", "$it h") },

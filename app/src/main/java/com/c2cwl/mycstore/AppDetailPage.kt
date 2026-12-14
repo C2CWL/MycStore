@@ -110,9 +110,7 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
                 Hint(address)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Badge(provider)
-                    if (provider == "GitHub" || provider == "Codeberg") Chip(
-                        if (source.key.contains("|1|")) p.t("含预发布", "Includes previews") else p.t("正式渠道", "Stable channel"),
-                        Tone.Mute)
+                    ProjectPolicyChip(model, source.key)
                 }
             }
         }
@@ -148,6 +146,7 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
             }
             Button(p.t("查看下载", "View downloads"), Modifier.weight(1f), tint = true, icon = 4, click = openDownloads)
         }
+        DetailVersions(model, source, local, trusted, wrongSigner, active, openDownloads)
         Column(Modifier.fillMaxWidth().selectableGroup(), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             Box(Modifier.semantics { heading() }) { TextLine(p.t("安装包", "APK variants"), 17, bold = true) }
             Hint(p.t("选择适合此设备的单 APK", "Choose a standalone APK for this device"))

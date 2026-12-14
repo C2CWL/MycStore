@@ -3,27 +3,37 @@ package com.c2cwl.mycstore
 import android.content.Context
 import android.net.Uri
 import android.util.Base64
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.emptyPreferences
 import org.json.JSONObject
 import org.json.JSONArray
 import java.net.HttpURLConnection
 import java.io.InputStream
 
 // Never export credentials, signers, downloaded paths or network responses.
-fun backup(sources: List<Source>): String {
+fun backup(sources: List<Source>, prefs: Preferences = emptyPreferences()): String {
     val rows = JSONArray()
-    for (source in sources) rows.put(JSONObject().put("key", source.key).put("ignored", source.ignored))
+    for (source in sources) rows.put(JSONObject().put("key", source.key).put("ignored", source.ignored)
+        .put("prerelease", prefs.policy(source.key).name))
     return JSONObject().put("schema", 1).put("sources", rows).toString()
         .also { require(it.length <= 1_000_000 && sources.size <= 500) }
 }
 
-fun restore(text: String): List<Source> {
+internal data class RestoredSource(val source: Source, val policy: PrereleasePolicy) {
+    val key get() = source.key
+}
+
+fun restore(text: String): List<Source> = restoreSubscriptions(text).map { it.source }
+
+internal fun restoreSubscriptions(text: String): List<RestoredSource> {
     val json = JSONObject(text)
     require(json.getInt("schema") == 1)
     val list = json.getJSONArray("sources")
     require(list.length() <= 500)
     return List(list.length()) { i ->
         val item = list.getJSONObject(i)
-        Source(validateKey(item.getString("key")), ignored = item.getString("ignored").also { require(it.length <= 256) })
+        val row = Source(validateKey(item.getString("key")), ignored = item.getString("ignored").also { require(it.length <= 256) })
+        RestoredSource(row, prereleasePolicy(row.key, item.opt("prerelease") as? String))
     }.distinctBy { it.key }
 }
 

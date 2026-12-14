@@ -25,13 +25,17 @@ internal data class FdroidRepo(
 )
 internal data class FdroidApp(
     val repo: FdroidRepo, val packageName: String, val name: String, val summary: String,
-    val categories: List<String>, val versions: List<FdroidVersion>
+    val categories: List<String>, val versions: List<FdroidVersion>,
+    val webSite: String? = null, val issueTracker: String? = null
 )
 internal data class FdroidVersion(
     val name: String, val code: Long, val size: Long, val sha256: String, val signers: List<String>,
     val path: String, val minSdk: Int = 0, val maxSdk: Int? = null, val abis: List<String> = emptyList(),
-    val notes: String = ""
-)
+    val notes: String = "", val targetSdk: Int? = null, val added: Long? = null,
+    val releaseChannels: List<String>? = null
+) {
+    val preview get() = releaseChannels.orEmpty().any { it.equals("Beta", ignoreCase = true) }
+}
 internal data class FdroidSnapshot(val timestamp: Long, val apps: List<FdroidApp>)
 
 internal data class IndexReport(val snapshot: FdroidSnapshot, val cached: Boolean = false, val sameEntry: Boolean = false)
@@ -134,9 +138,10 @@ internal object FdroidCatalog {
         if (entry.timestamp > System.currentTimeMillis() + FUTURE_SKEW) throw Problem("invalid")
         guardFdroidGeneration(entry, cached?.let { it.timestamp to it.indexHash })
         guardFdroidGeneration(entry, floor)
-        if (cached != null && cached.timestamp == entry.timestamp) return IndexReport(cached.snapshot(repo), sameEntry = true)
+        // Older projections omitted channels and SDK/link metadata. A delta cannot fill unchanged rows.
+        if (cached?.completeProjection == true && cached.timestamp == entry.timestamp) return IndexReport(cached.snapshot(repo), sameEntry = true)
 
-        val diff = cached?.let { entry.diffs[it.timestamp] }?.takeIf { it.size < entry.index.size }
+        val diff = cached?.takeIf { it.completeProjection }?.let { entry.diffs[it.timestamp] }?.takeIf { it.size < entry.index.size }
         val projection = if (cached != null && diff != null) {
             try {
                 val update = fetchProjection(repo, diff, directory, diff = true)
@@ -255,7 +260,7 @@ private fun readIndex(context: Context, repo: FdroidRepo): FdroidCachedIndex? {
 private fun writeIndex(file: AtomicFile, index: FdroidCachedIndex) = writeAtomic(file) { stream ->
     val out = stream.bufferedWriter(StandardCharsets.UTF_8)
     // Serialize one package at a time to avoid a second in-memory copy of the catalog.
-    out.write("{\"timestamp\":${index.timestamp},\"indexHash\":\"")
+    out.write("{\"projectionVersion\":2,\"timestamp\":${index.timestamp},\"indexHash\":\"")
     out.write(index.indexHash)
     out.write("\",\"packages\":{")
     val packages = index.projection.getJSONObject("packages")

@@ -78,17 +78,18 @@ private suspend fun Context.activeSource(key: String): Source? {
 
 private suspend fun commitRelease(
     context: Context, key: String, trigger: String, report: IndexReport? = null,
-    resolve: (Source) -> Release
+    resolve: (Source, PrereleasePolicy) -> Release?
 ): Boolean {
     val dao = context.records()
     currentCoroutineContext().ensureActive()
     return withContext(NonCancellable) {
         val saved = LibraryDb.open(context).withTransaction {
             val row = context.activeSource(key) ?: return@withTransaction null
-            val release = resolve(row)
+            val policy = context.settings.data.first().policy(key)
+            val release = resolve(row, policy)?.takeIf { it.matchesPolicy(policy) }
             val before = row.latest()
             if (!row.allowedUpdate(preferredSources(context.settings.data.first()))) return@withTransaction null
-            dao.save(key, release)
+            dao.saveSelection(key, release)
             before to release
         }
         if (saved == null) {
@@ -99,7 +100,7 @@ private suspend fun commitRelease(
         val current = context.activeSource(key)
         val result = when {
             current == null || current.latest() != release -> "skipped-preferred"
-            shouldNotify(before, release, current) -> {
+            release != null && shouldNotify(before, release, current) -> {
                 updateNotice(context, key, release)
                 "notified"
             }
@@ -135,9 +136,9 @@ internal suspend fun applySnapshot(context: Context, id: String, report: IndexRe
     var recorded = false
     for (row in rows) {
         try {
-            val saved = commitRelease(context, row.key, trigger, report) { current ->
+            val saved = commitRelease(context, row.key, trigger, report) { current, policy ->
                 val pkg = fdroidPackage(validateKey(current.key)) ?: throw Problem("package")
-                signedRelease(context, apps[pkg] ?: throw Problem("repo_app"), current)
+                signedRelease(context, apps[pkg] ?: throw Problem("repo_app"), current, policy)
             }
             if (saved && !recorded) {
                 recordSuccess(context, trigger, row.key)
@@ -173,7 +174,7 @@ internal suspend fun runUpdateCheck(
             }
         } else {
             val release = Catalog.latest(context, key)
-            if (commitRelease(context, key, trigger) { release }) recordSuccess(context, trigger, key)
+            if (commitRelease(context, key, trigger) { _, _ -> release }) recordSuccess(context, trigger, key)
         }
         Result.success()
     } catch (e: CancellationException) { throw e }

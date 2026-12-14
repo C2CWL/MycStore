@@ -25,7 +25,8 @@ private val packagePattern = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_
 
 internal data class FdroidIndexRef(val path: String, val sha256: String, val size: Long, val packages: Int)
 internal data class FdroidSignedEntry(val timestamp: Long, val index: FdroidIndexRef, val diffs: Map<Long, FdroidIndexRef>)
-internal data class FdroidCachedIndex(val timestamp: Long, val indexHash: String, val projection: JSONObject) {
+internal data class FdroidCachedIndex(val timestamp: Long, val indexHash: String, val projection: JSONObject,
+                                     val completeProjection: Boolean = true) {
     fun snapshot(repo: FdroidRepo): FdroidSnapshot {
         val packages = projection.getJSONObject("packages")
         val locale = Locale.getDefault()
@@ -41,7 +42,8 @@ internal data class FdroidCachedIndex(val timestamp: Long, val indexHash: String
             if (candidates.isEmpty()) return@mapNotNull null
             FdroidApp(repo, packageName, localized(metadata?.optJSONObject("name"), locale).ifBlank { packageName },
                 localized(metadata?.optJSONObject("summary"), locale),
-                metadata?.optJSONArray("categories").strings().distinct(), candidates)
+                metadata?.optJSONArray("categories").strings().distinct(), candidates,
+                metadata?.opt("webSite") as? String, metadata?.opt("issueTracker") as? String)
         }.sortedWith(compareBy<FdroidApp> { it.name.lowercase(Locale.ROOT) }.thenBy { it.packageName }).toList()
         return FdroidSnapshot(timestamp, all)
     }
@@ -147,7 +149,8 @@ internal fun parseFdroidCache(reader: Reader): FdroidCachedIndex {
     val hash = normalizedDigest(root.opt("indexHash")) ?: throw Problem("hash")
     val packages = root.optJSONObject("packages") ?: throw Problem("invalid")
     return FdroidCachedIndex(timestamp, hash,
-        JSONObject().put("repo", JSONObject().put("timestamp", timestamp)).put("packages", packages))
+        JSONObject().put("repo", JSONObject().put("timestamp", timestamp)).put("packages", packages),
+        completeProjection = root.long("projectionVersion") == 2L)
 }
 
 private fun fdroidVersion(value: JSONObject, key: String, locale: Locale): FdroidVersion? {
@@ -170,7 +173,9 @@ private fun fdroidVersion(value: JSONObject, key: String, locale: Locale): Fdroi
     if (max != null && max < min) return null
     return FdroidVersion((manifest.opt("versionName") as? String)?.takeIf { it.isNotBlank() } ?: code.toString(),
         code, size, hash, pins, path, min, max, manifest.optJSONArray("nativecode").strings().distinct(),
-        localized(value.optJSONObject("whatsNew"), locale))
+        localized(value.optJSONObject("whatsNew"), locale),
+        sdk?.long("targetSdkVersion")?.takeIf { it in 1..Int.MAX_VALUE.toLong() }?.toInt(),
+        value.long("added")?.takeIf { it > 0 }, value.optJSONArray("releaseChannels")?.strings())
 }
 
 private fun localized(translations: JSONObject?, locale: Locale): String {
@@ -213,18 +218,20 @@ private val fileShape = fields(
 private val manifestShape = fields(
     "versionCode" to Integer, "versionName" to Text(256, true), "maxSdkVersion" to Integer,
     "nativecode" to ArrayOf(Text(32), 64), "signer" to fields("sha256" to ArrayOf(Text(64), 32)),
-    "usesSdk" to fields("minSdkVersion" to Integer, "maxSdkVersion" to Integer)
+    "usesSdk" to fields("minSdkVersion" to Integer, "maxSdkVersion" to Integer, "targetSdkVersion" to Integer)
 )
 private val versionShape = fields("file" to fileShape, "manifest" to manifestShape,
+    "added" to Integer, "releaseChannels" to ArrayOf(Text(64), 32),
     "whatsNew" to MapOf(Text(16000, true), 256))
 private val packagesShape = MapOf(fields(
     "metadata" to fields(
         "name" to MapOf(Text(256, true), 256), "summary" to MapOf(Text(1024, true), 256),
+        "webSite" to Text(1024), "issueTracker" to Text(1024),
         "categories" to ArrayOf(Text(96, true), 128)
     ), "versions" to MapOf(versionShape, 256)
 ), MAX_PACKAGES)
 private val indexShape = fields("repo" to fields("timestamp" to Integer), "packages" to packagesShape)
-private val cacheShape = fields("timestamp" to Integer, "indexHash" to Text(64), "packages" to packagesShape)
+private val cacheShape = fields("projectionVersion" to Integer, "timestamp" to Integer, "indexHash" to Text(64), "packages" to packagesShape)
 private val refShape = fields(
     "name" to Text(1025), "sha256" to Text(64), "size" to Integer, "numPackages" to Integer
 )
