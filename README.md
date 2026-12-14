@@ -1,6 +1,6 @@
 # MycStore
 
-个人 Android 应用管理器。Android 8.0+ · `com.c2cwl.mycstore` · 0.7.0（versionCode 8），版本由 `app/build.gradle.kts` 管理。Kotlin、Compose Foundation 自绘界面、Room、DataStore、WorkManager；Rust 通过 JNI 处理发布数据和 ABI 排序。无 Material 3 依赖。
+个人 Android 应用管理器。Android 8.0+ · `com.c2cwl.mycstore` · 0.8.0（versionCode 9），版本由 `app/build.gradle.kts` 管理。Kotlin、Compose Foundation 自绘界面、Room、DataStore、WorkManager；Rust 通过 JNI 处理发布数据和 ABI 排序。无 Material 3 依赖。
 
 ## 使用
 
@@ -14,9 +14,13 @@
 
 签名目录按系统语言选择图标和截图，找不到时依次尝试同语言、英文和其他可用语言。优先显示手机截图，缺失时尝试平板截图。仓库需支持签名的 index-v2，目录元数据也兼容 v1 风格的图标文件名和 `phoneScreenshots`。升级后旧缓存仍可浏览，下次成功同步完整目录后可补齐图片信息。缺少截图、作者、简介、日期或大小时省略对应内容。
 
-项目直连和 JSON 清单在已知包名且系统允许访问时读取本机应用图标。无法取得图标时按包名或名称显示固定配色的文字头像。不会把本机应用清单发给仓库。
+列表、网格、更新行、详情和轮播按同一顺序显示图标：已安装应用 → 已校验 APK 的缓存图标 → 签名目录图标 → 清单提供的图片或仓库图标 → GitHub 开发者头像 → 文字头像。已知来源签名时，跳过签名不符的本机应用。MycStore 下载并校验 APK 后会异步尝试提取图标，未安装也可显示。开发者头像仅用于 GitHub 公共主机，不能用来确认应用身份。
 
-浏览时会向对应仓库请求尚未缓存的图片，仓库能看到被请求的图片路径。图片仅通过 HTTPS 从同主机的仓库目录加载，不携带 GitHub 令牌。图标上限 1 MiB，单张截图上限 5 MiB。图片在内存和应用私有缓存目录中复用，系统可清除磁盘缓存。离线时仍可搜索本机目录和查看已缓存的图片。
+没有可用本机图标、APK 缓存或目录图标的项目，在界面展示时才按需解析。GitHub、GitLab.com、Codeberg 项目从 HEAD 文件树中查找启动图标和商店图片，优先使用 AndroidManifest.xml 声明的光栅图标。最多尝试 3 张候选图，跳过 XML 图标，不为找图标下载 APK。图标解析独立于更新检查，最多同时处理 2 个来源。找到和未找到的结果都缓存 7 天，已知版本标签变化时重新解析。临时故障从 1 小时起退避，最长 24 小时。遇到限流，所有仓库图标请求暂停至重置时间。
+
+JSON 图标按需单独读取清单。可选字段 `icon`、`iconUrl` 或 `icon_url` 可填相对路径、同主机 HTTPS 地址或支持的代码托管站点图片地址。`repository`、`repo` 或 `homepage` 可填 GitHub、GitLab.com、Codeberg 等项目的 HTTPS 地址。没有图标线索时仍显示文字头像。这些字段不参与版本选择、APK 校验或签名信任。
+
+浏览时，服务器可以看到请求的清单、项目和图片路径，不会收到本机应用清单。签名目录图片仍限同主机仓库目录。所有请求使用 HTTPS。GitHub 文件树与版本查询共用 API 额度和令牌，令牌只发给 `api.github.com` 首跳，原始文件、头像及重定向请求均不带令牌。私有项目的原始图片可能无法读取。图标上限 1 MiB，单张截图上限 5 MiB。图片在内存和应用私有缓存目录中复用，系统可清除磁盘缓存。离线时仍可搜索本机目录和查看已缓存的图片。
 
 ## 来源与限制
 
