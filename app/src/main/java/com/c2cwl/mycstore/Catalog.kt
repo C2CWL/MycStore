@@ -4,7 +4,6 @@ import android.content.Context
 import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.URI
 
 val providers = listOf("GitHub", "GitLab", "Codeberg", "F-Droid", "JSON")
 fun sourceKey(kind: String, input: String, preview: Boolean): String {
@@ -67,7 +66,8 @@ fun normalize(kind: String, raw: String, path: String, previews: Boolean): JSONO
     }
     when (kind) {
         "Codeberg" -> {
-            val data = JSONArray(raw).objects().first { !it.optBoolean("draft") && (previews || !it.optBoolean("prerelease")) }
+            // "invalid" covers unusable releases. "repo_app" refers to signed catalogues only.
+            val data = codebergRelease(JSONArray(raw), previews) ?: throw Problem("invalid")
             out.put("tag_name", data.getString("tag_name")).put("body", data.optString("body"))
                 .put("prerelease", data.optBoolean("prerelease"))
             for (file in data.getJSONArray("assets").objects()) {
@@ -78,17 +78,23 @@ fun normalize(kind: String, raw: String, path: String, previews: Boolean): JSONO
             val data = JSONObject(raw)
             out.put("tag_name", data.getString("tag_name")).put("body", data.optString("description"))
             for (file in data.getJSONObject("assets").getJSONArray("links").objects()) {
-                val url = file.getString("url")
-                val name = file.optString("name").takeIf { it.endsWith(".apk", true) }
-                    ?: URI(url).path?.substringAfterLast('/') ?: continue
+                val (name, url) = gitlabApk(file) ?: continue
                 add(name, url, 0)
             }
         }
         "JSON" -> {
             val data = JSONObject(raw)
-            out.put("tag_name", data.getString("tag")).put("body", data.optString("notes"))
-            for (file in data.getJSONArray("files").objects()) add(file.getString("name"),
-                file.getString("url"), file.getLong("size"), "sha256:${file.getString("sha256")}")
+            out.put("tag_name", data.requiredText("tag", "json_missing_")).put("body", data.optString("notes"))
+            val files = data.optJSONArray("files") ?: throw Problem("json_missing_files")
+            for (i in 0 until files.length()) {
+                val prefix = "json_file_${i}_"
+                val file = files.optJSONObject(i) ?: throw Problem(prefix + "name")
+                val name = file.requiredText("name", prefix)
+                if (!name.endsWith(".apk", true)) continue
+                val url = file.requiredText("url", prefix)
+                val size = file.opt("size")?.toString()?.toLongOrNull() ?: throw Problem(prefix + "size")
+                add(name, url, size, "sha256:${file.requiredText("sha256", prefix)}")
+            }
         }
         else -> error("Unsupported feed")
     }
@@ -105,13 +111,24 @@ object Catalog {
         if (kind == "F-Droid" || kind == FDROID_REPO_KIND) return signedLatest(context, key)
         val previews = key.contains("|1|")
         val url = when (kind) {
-            "GitHub" -> "https://api.github.com/repos/$path/" + if (previews) "releases?per_page=10" else "releases/latest"
+            "GitHub" -> "https://api.github.com/repos/$path/" + if (previews) "releases?per_page=30" else "releases/latest"
             "GitLab" -> "https://gitlab.com/api/v4/projects/${path.replace("/", "%2F")}/releases/permalink/latest"
-            "Codeberg" -> "https://codeberg.org/api/v1/repos/$path/releases?limit=20"
+            "Codeberg" -> "https://codeberg.org/api/v1/repos/$path/releases"
             else -> path
         }
-        val conn = Network(context).open(url, kind == "GitHub")
-        val raw = try { conn.inputStream.bounded() } finally { conn.disconnect() }
+        suspend fun readPage(address: String): String {
+            val conn = Network(context).open(address, kind == "GitHub")
+            return try { conn.inputStream.bounded() } finally { conn.disconnect() }
+        }
+        val raw = if (kind == "Codeberg" || (kind == "GitHub" && previews)) {
+            val pages = mutableListOf<JSONArray>()
+            for (n in 1..3) {
+                val page = JSONArray(readPage(if (kind == "Codeberg") "$url?page=$n&limit=20" else "$url&page=$n"))
+                pages.add(page)
+                if (if (kind == "Codeberg") codebergRelease(page, previews) != null else githubPublished(page)) break
+            }
+            mergeReleasePages(pages)
+        } else readPage(url)
         val external = if (kind == "GitHub") null else normalize(kind, raw, path, previews)
         val ranked = selectApks(external?.toString() ?: raw, Build.SUPPORTED_ABIS.joinToString(","))
             ?: throw Problem("invalid")

@@ -118,28 +118,62 @@ private val syncGates = Array(8) { Mutex() }
 private fun lastFetch(id: String) = longPreferencesKey("fdroid:last:$id")
 
 internal suspend fun syncedFdroid(context: Context, repo: FdroidRepo, force: Boolean): FdroidSnapshot =
+    syncedFdroidReported(context, repo, force).snapshot
+
+internal suspend fun syncedFdroidReported(context: Context, repo: FdroidRepo, force: Boolean): IndexReport =
     syncGates[(repo.id.hashCode() and Int.MAX_VALUE) % syncGates.size].withLock {
         val previous = context.settings.data.first()[lastFetch(repo.id)] ?: 0L
         val fresh = now() - previous in 0 until 30 * 60_000L
-        if (fresh && !force) FdroidCatalog.cached(context, repo)?.let { return@withLock it }
-        FdroidCatalog.refresh(context, repo).also {
+        if (fresh && !force) FdroidCatalog.cached(context, repo)?.let { return@withLock IndexReport(it, cached = true) }
+        FdroidCatalog.refreshReported(context, repo).also {
             context.settings.edit { prefs -> prefs[lastFetch(repo.id)] = now() }
         }
     }
 
-internal suspend fun signedLatest(context: Context, key: String): Release {
-    val repos = FdroidCatalog.repos(context)
-    val pkg = fdroidPackage(key) ?: throw Problem("package")
-    val repo = if (key.startsWith("F-Droid|")) repos.firstOrNull { it.builtIn && it.name == "F-Droid" }
-    else parseFdroidSource(key.address())?.first?.let { id -> repos.firstOrNull { it.id == id } }
-    if (repo == null) throw Problem("repo_missing")
-    val from = syncedFdroid(context, repo, false).apps.firstOrNull { it.packageName == pkg } ?: throw Problem("repo_app")
-    val bound = context.records().source(key)
-    val signer = bound?.signer.orEmpty().ifEmpty { installed(context, pkg)?.signer.orEmpty() }
-    val variants = from.versions.filter {
-        fdroidCompatible(it) && (signer.isEmpty() || matchesSigner(it.signers, signer)) &&
-            (bound?.pkg.isNullOrEmpty() || variant(it.path.substringAfterLast('/'), it.code.toString()) == bound?.variant)
+internal fun fdroidRepoId(key: String): String? = when (key.substringBefore('|')) {
+    "F-Droid" -> "fdroid"
+    FDROID_REPO_KIND -> parseFdroidSource(key.address())?.first
+    else -> null
+}
+
+internal fun Source.boundVariant() = variant.takeIf { pkg.isNotEmpty() }
+
+internal data class FdroidChoice(val latest: FdroidVersion, val selected: FdroidVersion)
+
+internal fun pickFdroid(
+    versions: List<FdroidVersion>, compatible: (FdroidVersion) -> Boolean, signer: String,
+    boundVariant: String?, requested: FdroidVersion? = null, download: Boolean = false,
+    installedCode: Long? = null
+): FdroidChoice {
+    val device = versions.filter(compatible)
+    if (device.isEmpty()) throw Problem("repo_variant")
+    val signed = device.filter { signer.isEmpty() || matchesSigner(it.signers, signer) }
+    if (signed.isEmpty()) throw Problem("signer")
+    if (requested != null && requested !in signed)
+        throw Problem(if (requested in versions) "repo_variant" else "repo_changed")
+    val candidates = signed.filter {
+        boundVariant == null || variant(it.path.substringAfterLast('/'), it.code.toString()) == boundVariant
     }
-    val latest = variants.maxByOrNull { it.code } ?: throw Problem(if (signer.isEmpty()) "repo_variant" else "signer")
-    return from.toRelease(latest)
+    if (requested != null && requested !in candidates) {
+        if (download && installedCode != null && requested.code < installedCode) throw Problem("downgrade")
+        throw Problem(if (download) "package" else "repo_variant")
+    }
+    val latest = candidates.maxByOrNull { it.code } ?: throw Problem("repo_variant")
+    return FdroidChoice(latest, requested ?: latest)
+}
+
+internal fun FdroidApp.latestRelease(
+    signer: String, boundVariant: String?, compatible: (FdroidVersion) -> Boolean
+): Release = toRelease(pickFdroid(versions, compatible, signer, boundVariant).latest)
+
+internal fun signedRelease(context: Context, app: FdroidApp, bound: Source?): Release {
+    val signer = bound?.signer.orEmpty().ifEmpty { installed(context, app.packageName)?.signer.orEmpty() }
+    return app.latestRelease(signer, bound?.boundVariant(), ::fdroidCompatible)
+}
+
+internal suspend fun signedLatest(context: Context, key: String): Release {
+    val pkg = fdroidPackage(key) ?: throw Problem("package")
+    val repo = FdroidCatalog.repos(context).firstOrNull { it.id == fdroidRepoId(key) } ?: throw Problem("repo_missing")
+    val from = syncedFdroid(context, repo, false).apps.firstOrNull { it.packageName == pkg } ?: throw Problem("repo_app")
+    return signedRelease(context, from, context.records().source(key))
 }

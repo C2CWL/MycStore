@@ -20,6 +20,11 @@ class MainActivity : ComponentActivity() {
         downloadsIntent = intent.takeIf { it.action == SHOW_DOWNLOADS }
         setContent { Library(model, intent.action, downloadsIntent) }
     }
+    override fun onStart() {
+        super.onStart()
+        model.onForeground()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)

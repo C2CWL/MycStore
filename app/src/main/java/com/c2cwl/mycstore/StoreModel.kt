@@ -48,8 +48,8 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
 
     init {
         action {
-            migrate(app, dao)
-            maintain(app)
+            checkStep(app, "foreground", "migrate") { migrate(app, dao) }
+            checkStep(app, "foreground", "maintain") { maintain(app) }
             val saved = prefs.first()
             schedule(app, saved[automatic] == true)
             if (saved[shizuku] == true && saved[installer] == null) app.settings.edit {
@@ -70,7 +70,12 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
         action {
             try {
                 val key = sourceKey(kind, text, preview)
-                lookup.value = key to Catalog.latest(app, key)
+                try {
+                    lookup.value = key to Catalog.latest(app, key)
+                } catch (e: Problem) {
+                    CheckLog.write(app, "discover", key, "error:${e.reason}")
+                    throw e
+                }
             } finally { loading.value = false }
         }
     }
@@ -102,18 +107,24 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
                     errors = state.errors - repo.id))) break
         }
         try {
-            val snapshot = syncedFdroid(app, repo, true)
-            fdOperations.withLock {
-                if (repo in FdroidCatalog.repos(app)) {
+            withRepoRound(repo.id) {
+                val report = syncedFdroidReported(app, repo, true)
+                val snapshot = report.snapshot
+                fdOperations.withLock {
+                    if (repo !in FdroidCatalog.repos(app)) return@withRepoRound
                     fdBrowser.update { old ->
                         old.copy(apps = old.apps.filterNot { it.repo.id == repo.id } + snapshot.apps,
                             timestamps = old.timestamps + (repo.id to snapshot.timestamp))
                     }
                     message.value = "repo_synced"
                 }
+                checkStep(app, "discover", "repo|${repo.id}") {
+                    applySnapshot(app, repo.id, report, dao.sources().filter { fdroidRepoId(it.key) == repo.id }, "discover")
+                }
             }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
+            CheckLog.write(app, "discover", "repo|${repo.id}", "error:${e.reason()}", waitMillis = (e as? Temporary)?.waitMillis ?: 0)
             fdBrowser.update { it.copy(errors = it.errors + (repo.id to e.reason())) }
         } finally {
             fdBrowser.update { it.copy(syncing = it.syncing - repo.id) }
@@ -164,11 +175,8 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
                     ?: current?.signer.orEmpty()
                 if (reference.isNotEmpty() && current?.signer?.let { it.isNotEmpty() && it != reference } == true)
                     throw Problem("signer")
-                val versions = entry.versions.filter { fdroidCompatible(it) &&
-                    (reference.isEmpty() || matchesSigner(it.signers, reference)) }
-                val latest = versions.maxByOrNull { it.code } ?: throw Problem(if (reference.isEmpty()) "repo_variant" else "signer")
-                val selected = if (version == null) latest else versions.firstOrNull { it == version } ?:
-                    throw Problem(if (entry.versions.any { it == version }) "repo_variant" else "repo_changed")
+                val (latest, selected) = pickFdroid(entry.versions, ::fdroidCompatible, reference,
+                    current?.boundVariant(), version, download, local?.code)
                 if (download && local != null && selected.code < local.code) throw Problem("downgrade")
                 val release = entry.toRelease(selected)
                 val file = release.files.single()
@@ -235,9 +243,10 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun ignore(source: Source, tag: String) = action { dao.ignore(source.key, tag) }
+    fun onForeground() = action { foregroundChecks(app) }
+
     fun check(rows: List<Source>) = action {
-        val selected = preferredSources(prefs.first())
-        rows.filter { it.allowedUpdate(selected) }.forEach { checkLater(app, it.key) }
+        dispatchChecks(app, rows, "manual")
         message.value = "checking"
     }
     fun cancel(task: Transfer) = action { discard(app, task) }

@@ -16,9 +16,9 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 class Problem(val reason: String) : IOException(reason)
-class Temporary(val reason: String) : IOException(reason)
+class Temporary(val reason: String, val waitMillis: Long = 0) : IOException(reason)
 fun Exception.reason() = when (this) {
-    is Problem -> reason
+    is Problem -> if (reason.startsWith("json_")) "invalid" else reason
     is Temporary -> reason
     is IOException -> "network"
     else -> "invalid"
@@ -71,7 +71,8 @@ class Network(private val context: Context) {
         var uri = secureUrl(address)
         if (github) {
             require(uri.host == "api.github.com" && uri.path.startsWith("/repos/"))
-            if ((context.settings.data.first()[blockedUntil] ?: 0) > now()) throw Temporary("limit")
+            val remaining = (context.settings.data.first()[blockedUntil] ?: 0L) - now()
+            if (remaining > 0) throw Temporary("limit", remaining)
         }
         repeat(5) { hop ->
             val auth = github && hop == 0
@@ -96,14 +97,14 @@ class Network(private val context: Context) {
                 if (auth) {
                     val left = conn.getHeaderField("X-RateLimit-Remaining")?.toIntOrNull()
                     val reset = conn.getHeaderField("X-RateLimit-Reset")?.toLongOrNull()?.times(1000) ?: 0L
-                    val wait = conn.getHeaderField("Retry-After")?.toLongOrNull()
+                    val wait = conn.retryDelay()
+                    val delay = maxOf(wait ?: 0L, if (left == 0 || status == 429 || status == 503) reset - now() else 0L)
+                    val limited = left == 0 || status == 429 || wait != null || (status == 503 && delay > 0)
                     context.settings.edit {
                         if (left != null) { it[quota] = left.toString(); it[resetAt] = reset }
-                        if (left == 0 || status == 429 || wait != null) {
-                            it[blockedUntil] = if (left == 0 && reset > now()) reset else now() + (wait ?: 60) * 1000
-                        }
+                        if (limited) it[blockedUntil] = maxOf(it[blockedUntil] ?: 0L, now() + delay.coerceAtLeast(60_000L))
                     }
-                    if (status == 403 && (left == 0 || wait != null)) throw Temporary("limit")
+                    if (limited && status in listOf(403, 429, 503)) throw Temporary("limit", delay.coerceAtLeast(60_000L))
                 }
                 when (status) {
                     200, 206, 416 -> {
@@ -117,7 +118,7 @@ class Network(private val context: Context) {
                             !(uri.host == "gitlab.com" && next.host == "storage.googleapis.com")) throw Problem("redirect")
                         uri = next
                     }
-                    429 -> throw Temporary("limit")
+                    429, 503 -> throw serverFailure(status, conn.retryDelay())
                     408, in 500..599 -> throw Temporary("network")
                     else -> throw Problem("HTTP $status")
                 }
