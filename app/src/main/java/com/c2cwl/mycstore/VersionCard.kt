@@ -52,7 +52,16 @@ internal fun DetailVersions(
     var viewer by rememberSaveable(source.key) { mutableStateOf(false) }
     var limit by rememberSaveable(source.key, policy) { mutableIntStateOf(5) }
     val name = source.displayName()
-    DetailInfo(model, source, app, trusted, wrongSigner, local != null) { viewer = true }
+    val notes = remember(list, policy, source.key, source.release) {
+        val signed = fdroidPackage(source.key) != null
+        list?.entries.orEmpty().filter { policy.visible(it.release.preview) && it.release.hasNotes(signed) }.ifEmpty {
+            listOfNotNull(source.latest()?.takeIf { policy.visible(it.preview) && it.hasNotes(signed) }?.let {
+                VersionEntry(it, code = if (signed) it.tag.toLongOrNull() else null)
+            })
+        }
+    }
+    DetailInfo(model, source, app ?: catalogApps.current[source.key], trusted, wrongSigner, local != null,
+        if (notes.isNotEmpty()) ({ viewer = true }) else null)
     Column(Modifier.fillMaxWidth().panel().clip(RoundedCornerShape(22.dp))) {
         Row(Modifier.fillMaxWidth().background(Brush.horizontalGradient(listOf(p.accent, p.accent2)))
             .padding(horizontal = 14.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically,
@@ -104,19 +113,17 @@ internal fun DetailVersions(
         model.setPolicy(source.key, it)
         sheet = false
     }
-    if (viewer) {
-        val notes = list?.entries?.filter { policy.visible(it.release.preview) }.orEmpty().ifEmpty {
-            listOfNotNull(source.latest()?.takeIf { policy.visible(it.preview) }?.let {
-                VersionEntry(it, code = if (fdroidPackage(source.key) != null) it.tag.toLongOrNull() else null)
-            })
-        }
+    if (viewer && notes.isNotEmpty()) {
         ChangelogViewer(name, notes, local, prefs[autoTranslateNotes] == true) { viewer = false }
     }
 }
 
-internal fun Palette.releaseTime(entry: VersionEntry) = entry.published?.let {
+// toRelease includes the catalogue version name even when whatsNew is absent.
+internal fun Release.hasNotes(signed: Boolean) = notes.isNotBlank() && (!signed || notes != (versionName ?: tag))
+
+internal fun releaseTime(entry: VersionEntry) = entry.published?.let {
     formatReleaseTime(it, ZoneId.systemDefault(), dateOnly = entry.code != null)
-} ?: t("日期未知", "Date unknown")
+}
 
 @Composable
 internal fun VersionHeading(entry: VersionEntry, recommended: Boolean, installed: Boolean) {
@@ -155,9 +162,8 @@ private fun VersionRow(entry: VersionEntry, file: Asset, recommended: Boolean, i
         }
         Column(Modifier.widthIn(max = 125.dp), horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            TextLine(p.releaseTime(entry), 11, p.muted)
-            TextLine(if (file.size > 0) Formatter.formatShortFileSize(context, file.size)
-                else p.t("大小待获取", "Size unknown"), 13, bold = true)
+            releaseTime(entry)?.let { TextLine(it, 11, p.muted) }
+            if (file.size > 0) TextLine(Formatter.formatShortFileSize(context, file.size), 13, bold = true)
             when {
                 ignored -> Hint(p.label("ignored"))
                 !active -> Hint(p.t("未选定此来源", "Inactive source"))

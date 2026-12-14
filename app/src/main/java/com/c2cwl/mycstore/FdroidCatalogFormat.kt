@@ -14,6 +14,7 @@ import java.util.Locale
 import java.util.jar.JarFile
 import java.util.zip.ZipFile
 
+internal const val PROJECTION_VERSION = 3
 private const val MAX_ENTRY_JSON = 256 * 1024
 private const val MAX_PACKAGES = 12000
 private const val MAX_INDEX_BYTES = 160L * 1024L * 1024L
@@ -27,9 +28,10 @@ internal data class FdroidIndexRef(val path: String, val sha256: String, val siz
 internal data class FdroidSignedEntry(val timestamp: Long, val index: FdroidIndexRef, val diffs: Map<Long, FdroidIndexRef>)
 internal data class FdroidCachedIndex(val timestamp: Long, val indexHash: String, val projection: JSONObject,
                                      val completeProjection: Boolean = true) {
-    fun snapshot(repo: FdroidRepo): FdroidSnapshot {
+    val reduced get() = projection.optInt("reduced") == 1
+
+    fun snapshot(repo: FdroidRepo, locale: Locale = Locale.getDefault()): FdroidSnapshot {
         val packages = projection.getJSONObject("packages")
-        val locale = Locale.getDefault()
         val keys = packages.keys().asSequence()
         val all = keys.mapNotNull { packageName ->
             if (packageName.length > 255 || !packagePattern.matches(packageName)) return@mapNotNull null
@@ -43,7 +45,10 @@ internal data class FdroidCachedIndex(val timestamp: Long, val indexHash: String
             FdroidApp(repo, packageName, localized(metadata?.optJSONObject("name"), locale).ifBlank { packageName },
                 localized(metadata?.optJSONObject("summary"), locale),
                 metadata?.optJSONArray("categories").strings().distinct(), candidates,
-                metadata?.opt("webSite") as? String, metadata?.opt("issueTracker") as? String)
+                metadata?.opt("webSite") as? String, metadata?.opt("issueTracker") as? String,
+                fdroidArtwork(repo, packageName, metadata, locale),
+                metadata?.long("lastUpdated")?.takeIf { it > 0 } ?: candidates.mapNotNull { it.added }.maxOrNull(),
+                (metadata?.opt("authorName") as? String)?.takeIf(String::isNotBlank))
         }.sortedWith(compareBy<FdroidApp> { it.name.lowercase(Locale.ROOT) }.thenBy { it.packageName }).toList()
         return FdroidSnapshot(timestamp, all)
     }
@@ -106,8 +111,25 @@ private fun ref(item: JSONObject): FdroidIndexRef = FdroidIndexRef(
     item.long("numPackages")?.takeIf { it in 0L..MAX_PACKAGES.toLong() }?.toInt() ?: throw Problem("invalid")
 )
 
-internal fun parseFdroidProjection(reader: Reader, diff: Boolean): JSONObject {
-    val root = projected(reader, indexShape)
+// Retry the same verified bytes with less optional metadata if they exceed the
+// original projection budget. Never publish a partial delta or relax APK validation.
+internal fun fullFdroidProjection(open: () -> Reader): JSONObject {
+    for (shape in listOf(indexShape, iconsOnlyShape)) {
+        try {
+            val root = parseProjection(open(), false, shape)
+            if (shape === iconsOnlyShape) root.put("reduced", 1)
+            return root
+        } catch (e: Problem) {
+            if (e.reason != "size" && e.reason != "invalid") throw e
+        }
+    }
+    return parseProjection(open(), false, coreShape).put("reduced", 1)
+}
+
+internal fun parseFdroidProjection(reader: Reader, diff: Boolean): JSONObject = parseProjection(reader, diff, indexShape)
+
+private fun parseProjection(reader: Reader, diff: Boolean, shape: Fields): JSONObject {
+    val root = projected(reader, shape)
     if (root.optJSONObject("repo")?.long("timestamp") == null) throw Problem("invalid")
     if (!root.has("packages") && diff) root.put("packages", JSONObject())
     if (root.optJSONObject("packages") == null) throw Problem("invalid")
@@ -149,8 +171,9 @@ internal fun parseFdroidCache(reader: Reader): FdroidCachedIndex {
     val hash = normalizedDigest(root.opt("indexHash")) ?: throw Problem("hash")
     val packages = root.optJSONObject("packages") ?: throw Problem("invalid")
     return FdroidCachedIndex(timestamp, hash,
-        JSONObject().put("repo", JSONObject().put("timestamp", timestamp)).put("packages", packages),
-        completeProjection = root.long("projectionVersion") == 2L)
+        JSONObject().put("repo", JSONObject().put("timestamp", timestamp)).put("packages", packages)
+            .also { if (root.optInt("reduced") == 1) it.put("reduced", 1) },
+        completeProjection = root.long("projectionVersion") == PROJECTION_VERSION.toLong())
 }
 
 private fun fdroidVersion(value: JSONObject, key: String, locale: Locale): FdroidVersion? {
@@ -180,15 +203,8 @@ private fun fdroidVersion(value: JSONObject, key: String, locale: Locale): Fdroi
 
 private fun localized(translations: JSONObject?, locale: Locale): String {
     if (translations == null) return ""
-    val keys = translations.keys().asSequence().sorted().toList()
-    val preferred = listOf(locale.toLanguageTag(), locale.language, "en-US", "en").filter(String::isNotBlank)
-    val sameLanguage = keys.firstOrNull {
-        it.substringBefore('-').substringBefore('_').equals(locale.language, ignoreCase = true)
-    }
-    val lookup = (preferred.take(2) + listOfNotNull(sameLanguage) + preferred.drop(2)).mapNotNull { request ->
-        keys.firstOrNull { it.replace('_', '-').equals(request, ignoreCase = true) }
-    }
-    return (lookup + keys).asSequence().mapNotNull { translations.opt(it) as? String }.firstOrNull { it.isNotBlank() }.orEmpty()
+    return localeKeys(translations, locale).asSequence()
+        .mapNotNull { translations.opt(it) as? String }.firstOrNull { it.isNotBlank() }.orEmpty()
 }
 
 private fun normalizedDigest(value: Any?): String? =
@@ -203,13 +219,14 @@ private fun JSONArray?.strings(): List<String> =
     if (this == null) emptyList() else List(length()) { opt(it) as? String }.filterNotNull()
 
 // Preserve only fields that can be presented or used for validation; ignore descriptions,
-// translated artwork, permissions, and other large non-essential data before allocating them.
+// permissions, and other large non-essential data before allocating them.
 private sealed interface Shape
 private data class Fields(val values: Map<String, Shape>) : Shape
 private data class MapOf(val item: Shape, val max: Int) : Shape
 private data class ArrayOf(val item: Shape, val max: Int) : Shape
 private data class Text(val max: Int, val truncate: Boolean = false) : Shape
 private data object Integer : Shape
+private data class ImageObject(val shape: Shape) : Shape
 private fun fields(vararg entries: Pair<String, Shape>) = Fields(mapOf(*entries))
 
 private val fileShape = fields(
@@ -223,15 +240,28 @@ private val manifestShape = fields(
 private val versionShape = fields("file" to fileShape, "manifest" to manifestShape,
     "added" to Integer, "releaseChannels" to ArrayOf(Text(64), 32),
     "whatsNew" to MapOf(Text(16000, true), 256))
-private val packagesShape = MapOf(fields(
-    "metadata" to fields(
-        "name" to MapOf(Text(256, true), 256), "summary" to MapOf(Text(1024, true), 256),
-        "webSite" to Text(1024), "issueTracker" to Text(1024),
-        "categories" to ArrayOf(Text(96, true), 128)
-    ), "versions" to MapOf(versionShape, 256)
+private val screenshotsShape = MapOf(ArrayOf(ImageObject(fileShape), 128), 256)
+private val legacyScreens = ArrayOf(Text(1025), 128)
+private val metadataShape = fields(
+    "name" to MapOf(Text(256, true), 256), "summary" to MapOf(Text(1024, true), 256),
+    "webSite" to Text(1024), "issueTracker" to Text(1024),
+    "authorName" to Text(256, true), "lastUpdated" to Integer,
+    "icon" to ImageObject(MapOf(ImageObject(fileShape), 256)),
+    "screenshots" to fields("phone" to screenshotsShape, "sevenInch" to screenshotsShape, "tenInch" to screenshotsShape),
+    "localized" to MapOf(fields("phoneScreenshots" to legacyScreens), 256),
+    "phoneScreenshots" to legacyScreens,
+    "categories" to ArrayOf(Text(96, true), 128)
+)
+private fun packagesShape(metadata: Fields) = MapOf(fields(
+    "metadata" to metadata, "versions" to MapOf(versionShape, 256)
 ), MAX_PACKAGES)
-private val indexShape = fields("repo" to fields("timestamp" to Integer), "packages" to packagesShape)
-private val cacheShape = fields("projectionVersion" to Integer, "timestamp" to Integer, "indexHash" to Text(64), "packages" to packagesShape)
+private fun indexFields(metadata: Fields) = fields("repo" to fields("timestamp" to Integer), "packages" to packagesShape(metadata))
+private val indexShape = indexFields(metadataShape)
+private val iconsOnly = Fields(metadataShape.values - setOf("screenshots", "localized", "phoneScreenshots"))
+private val iconsOnlyShape = indexFields(iconsOnly)
+private val coreShape = indexFields(Fields(iconsOnly.values - setOf("icon", "authorName", "lastUpdated")))
+private val cacheShape = fields("projectionVersion" to Integer, "reduced" to Integer, "timestamp" to Integer,
+    "indexHash" to Text(64), "packages" to packagesShape(metadataShape))
 private val refShape = fields(
     "name" to Text(1025), "sha256" to Text(64), "size" to Integer, "numPackages" to Integer
 )
@@ -296,10 +326,15 @@ private class TokenLimitedReader(private val source: Reader) : Reader() {
     override fun close() = source.close()
 }
 
-private fun readValue(input: JsonReader, shape: Shape, budget: ProjectionBudget): Any {
-    budget.node()
+private fun readValue(input: JsonReader, shape: Shape, budget: ProjectionBudget, countNode: Boolean = true): Any {
+    if (countNode) budget.node()
     if (input.peek() == JsonToken.NULL) { input.nextNull(); return JSONObject.NULL }
     return when (shape) {
+        is ImageObject -> when (input.peek()) {
+            JsonToken.STRING -> readValue(input, Text(1025), budget, countNode = false)
+            JsonToken.BEGIN_OBJECT -> readValue(input, shape.shape, budget, countNode = false)
+            else -> { input.skipValue(); JSONObject.NULL }
+        }
         is Fields -> {
             val result = JSONObject()
             input.beginObject()

@@ -4,6 +4,8 @@ import android.os.Build
 import android.text.format.Formatter
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.lazy.LazyRow
+import java.time.ZoneId
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.ui.graphics.Brush
@@ -86,7 +88,18 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
         installation.unavailable || Build.VERSION.SDK_INT >= 30 -> p.t("安装状态未知（包可见性受限）", "Unknown (limited package visibility)")
         else -> p.t("未安装", "Not installed")
     }
-    val heroTitle = source.displayName()
+    val versionState by model.versions.state.collectAsStateWithLifecycle()
+    val list = versionState.takeIf { it.matches(source) }?.list
+    val app = list?.app ?: catalogApps.current[source.key]
+    val heroTitle = app?.name ?: source.displayName()
+    val quick = release?.let { source.quickAsset(it, local) }
+    val published = list?.entries?.firstOrNull {
+        release != null && it.release.tag == release.tag && it.release.files == release.files
+    }?.published
+    val canStart = active && !ignored && !wrongSigner && !installation.loading &&
+        !installation.unavailable && release != null && source.error.isEmpty() &&
+        !source.knownDowngrade(release, local)
+    var chooseFile by rememberSaveable(source.key, source.release) { mutableStateOf(false) }
     var removeConfirmation by rememberSaveable(source.key) { mutableStateOf(false) }
     var fileLimit by rememberSaveable(source.key, release?.tag) { mutableIntStateOf(8) }
     val visibleFiles = remember(release, source.pkg, source.variant, fileLimit) {
@@ -99,21 +112,52 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
     }
     var picked by rememberSaveable(source.key, source.release, source.variant) { mutableIntStateOf(0) }
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        val shades = tileColors(heroTitle)
-        Row(Modifier.fillMaxWidth().panel(28)
-            .background(Brush.linearGradient(listOf(shades.first().copy(alpha = .24f), shades.last().copy(alpha = .04f))))
-            .padding(18.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            Tile(heroTitle, 76)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Box(Modifier.semantics { heading() }) { TextLine(heroTitle, 25, bold = true) }
-                Hint(address)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Badge(provider)
+        val shades = tileColors(packageName ?: heroTitle)
+        Column(Modifier.fillMaxWidth().panel(28)
+            .background(Brush.linearGradient(listOf(shades.first().copy(alpha = .21f), p.surface)))
+            .padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                SourceIcon(source, 84, app)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Box(Modifier.semantics { heading() }) { TextLine(heroTitle, 24, bold = true) }
+                    app?.author?.let { TextLine(it, 14, p.tintInk, true) }
+                    if (address != heroTitle) Hint(address)
                     ProjectPolicyChip(model, source.key)
                 }
             }
+            when {
+                pending -> Button(p.t("查看下载与安装", "View downloads & install"), Modifier.fillMaxWidth(),
+                    active = true, icon = 4, click = openDownloads)
+                canStart && release != null && quick != null -> {
+                    val action = when {
+                        local == null -> p.t("下载安装", "Download & install")
+                        comparableCode == local.code -> p.t("重新安装", "Reinstall")
+                        comparableCode != null && comparableCode > local.code -> p.t("更新", "Update")
+                        else -> p.t("下载并校验", "Download & verify")
+                    }
+                    Button(action, Modifier.fillMaxWidth().heightIn(min = 54.dp), active = true, icon = 4) {
+                        model.queue(source, release, quick)
+                        openDownloads()
+                    }
+                }
+                canStart && release != null && release.files.size > 1 && !trusted ->
+                    Button(p.t("选择安装包", "Choose APK"), Modifier.fillMaxWidth(), active = true, icon = 19) {
+                        chooseFile = true
+                    }
+            }
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                item { QuickFact(14, p.t("来源", "Source"), provider) }
+                if (release != null) item { QuickFact(19, p.t("版本", "Version"), release.versionName ?: release.tag) }
+                if (quick != null && quick.size > 0) item {
+                    QuickFact(4, p.t("大小", "Size"), Formatter.formatShortFileSize(context, quick.size))
+                }
+                if (published != null) item {
+                    QuickFact(18, if (app == null) p.t("发布", "Published") else p.t("收录", "Added"),
+                        formatReleaseTime(published, ZoneId.systemDefault(), true))
+                }
+            }
         }
+        ScreenshotGallery(app?.artwork?.screenshots.orEmpty())
         Card {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -122,12 +166,13 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
                     TextLine(installLabel, 21, bold = true)
                     if (local != null) Hint(p.t("版本号", "Version code") + " " + local.code)
                 }
-                Box(Modifier.size(36.dp).background(p.tint, RoundedCornerShape(18.dp)), contentAlignment = Alignment.Center) {
+                if (release != null) Box(Modifier.size(36.dp).background(p.tint, RoundedCornerShape(18.dp)), contentAlignment = Alignment.Center) {
                     TextLine("→", 20, p.tintInk, true)
                 }
-                Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
+                if (release != null) Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
                     Hint(p.t("来源最新", "Latest from source"))
-                    TextLine(release?.tag ?: "—", 21, p.accent, true)
+                    TextLine(release.versionName ?: release.tag, 21, p.accent, true)
+                    if (signedCode != null) Hint(p.t("版本号", "Version code") + " " + signedCode)
                     Chip(releaseStatus, when {
                         wrongSigner -> Tone.Bad
                         ignored || comparableCode == null || local == null -> Tone.Mute
@@ -136,7 +181,7 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
                     })
                 }
             }
-            DetailDivider()
+            if (source.checked > 0 || source.error.isNotEmpty()) DetailDivider()
             if (source.checked > 0) Hint(p.t("上次检查", "Last checked") + " · " + date(source.checked))
             if (source.error.isNotEmpty()) TextLine(p.label(source.error), 14, p.danger)
         }
@@ -171,8 +216,8 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
                                 }
                                 TextLine(file.name, 15, bold = true)
                             }
-                            val size = if (file.size > 0) Formatter.formatFileSize(context, file.size) else p.t("大小待获取", "Size not reported")
-                            Hint(size + " · " + if (file.digest != null) p.t("来源提供 SHA-256", "Source SHA-256 available")
+                            val size = if (file.size > 0) Formatter.formatFileSize(context, file.size) + " · " else ""
+                            Hint(size + if (file.digest != null) p.t("来源提供 SHA-256", "Source SHA-256 available")
                                 else p.t("下载后本地校验", "Checked locally after download"))
                             if (!matches) TextLine(p.t("与已绑定的变体不匹配", "Does not match the bound variant"), 13, p.warn)
                             else if (selected && !pending && active) Button(p.t("下载此安装包", "Download this APK"), Modifier.fillMaxWidth(), active = true, icon = 4) {
@@ -188,10 +233,9 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
             }
             if (pending) Hint(p.t("已有任务。去下载页查看、继续或清理。", "A task already exists. Open Downloads to track, resume, or clear it."))
         }
-        if (release != null) DetailSection(p.t("更新日志", "What’s new"),
+        if (release != null && release.hasNotes(signedCode != null)) DetailSection(p.t("更新日志", "What’s new"),
             release.tag + if (release.preview) p.t(" · 预发布", " · Preview") else "") {
-            if (release.notes.isBlank()) Hint(p.t("该来源没有提供更新日志。", "No release notes were provided."))
-            else DetailNotes(release)
+            DetailNotes(release)
         }
         DetailSection(p.t("签名与来源", "Trust & source"), null) {
             Chip(if (trusted) p.t("已绑定证书", "Certificate bound") else p.t("尚未绑定证书", "Certificate not bound"),
@@ -229,6 +273,18 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
                 Button(p.t("移除订阅", "Remove subscription"), danger = true) { removeConfirmation = true }
             }
         }
+    }
+    if (chooseFile && canStart && !pending && !trusted && release != null) CatalogDialog({ chooseFile = false }) {
+        item { TextLine(p.t("选择安装包", "Choose APK"), 20, bold = true) }
+        items(release.files.size) { index ->
+            val file = release.files[index]
+            Button(file.name, Modifier.fillMaxWidth(), tint = true, icon = 4) {
+                chooseFile = false
+                model.queue(source, release, file)
+                openDownloads()
+            }
+        }
+        item { Button(p.t("取消", "Cancel"), Modifier.fillMaxWidth()) { chooseFile = false } }
     }
     if (removeConfirmation) Dialog(onDismissRequest = { removeConfirmation = false }) {
         Card {
@@ -307,4 +363,17 @@ private fun DetailNotes(release: Release) {
         }
     }
     if (translated.isEmpty() && !busy) Hint(p.t("首次翻译需下载离线模型。", "The first translation downloads the offline model."))
+}
+
+@Composable
+private fun QuickFact(icon: Int, label: String, value: String) {
+    val p = colors.current
+    Column(Modifier.widthIn(min = 86.dp, max = 180.dp).background(p.surface2, RoundedCornerShape(16.dp))
+        .padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            StoreIcon(icon, p.tintInk, Modifier.size(15.dp))
+            Caption(label)
+        }
+        TextLine(value, 14, bold = true)
+    }
 }

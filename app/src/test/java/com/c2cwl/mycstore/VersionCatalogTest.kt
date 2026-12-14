@@ -35,6 +35,8 @@ class VersionCatalogTest {
         assertEquals(1797225600000L, beta.added)
         assertTrue(beta.preview)
         assertTrue(app.toRelease(beta).preview)
+        assertFalse(app.toRelease(beta).hasNotes(signed = true))
+        assertTrue(app.toRelease(beta).copy(notes = "1.0\n\nChanges").hasNotes(signed = true))
         assertFalse(beta.copy(releaseChannels = listOf("Alpha", "Beta2")).preview)
         assertFalse(beta.copy(releaseChannels = emptyList()).preview)
         val stable = beta.copy(code = 9, releaseChannels = null)
@@ -49,10 +51,57 @@ class VersionCatalogTest {
         assertThrows(Problem::class.java) { pickFdroid(mixed, { true }, pin, null, beta, true) }
         assertEquals(FdroidChoice(stable, beta),
             pickFdroid(mixed, { true }, pin, null, beta, true, policy = PrereleasePolicy.SHOWN))
-        val cache = """{"projectionVersion":2,"timestamp":123,"indexHash":"$hash","packages":$packages}"""
+        val cache = """{"projectionVersion":3,"timestamp":123,"indexHash":"$hash","packages":$packages}"""
         val parsed = parseFdroidCache(cache.reader())
         assertTrue(parsed.completeProjection)
         assertEquals(app, parsed.snapshot(repo).apps.single())
+    }
+
+    @Test fun artworkSurvivesProjectionCacheAndSignedDelta() {
+        val data = JSONObject(packages)
+        val metadata = data.getJSONObject("org.example.app").getJSONObject("metadata")
+        metadata.put("icon", JSONObject("""{"en-US":{"name":"/icons/app.png","sha256":"$pin","size":321}}"""))
+            .put("screenshots", JSONObject("""{"phone":{"en-US":[{"name":"/images/one.png"}]}}"""))
+            .put("authorName", "Example").put("lastUpdated", 110L)
+        val projection = parseFdroidProjection("""{"repo":{"timestamp":123},"packages":$data}""".reader(), false)
+        val cache = parseFdroidCache("""{"projectionVersion":3,"timestamp":123,"indexHash":"$hash",
+            "packages":${projection.getJSONObject("packages")}}""".reader())
+        val entry = cache.snapshot(repo).apps.single()
+        assertEquals("Example", entry.author)
+        assertEquals(110L, entry.lastUpdated)
+        assertEquals(pin, entry.artwork.icon?.sha256)
+        assertEquals(321L, entry.artwork.icon?.size)
+        assertEquals("${repo.url}/images/one.png", entry.artwork.screenshots.single().url)
+        val delta = parseFdroidProjection("""{"repo":{"timestamp":124},"packages":{"org.example.app":{
+            "metadata":{"icon":null,"screenshots":{"phone":{"en-US":null}}}}}}""".reader(), true)
+        val changed = applyFdroidDiff(cache.projection, delta, 124, 1)
+        assertEquals(Artwork(), FdroidCachedIndex(124, hash, changed).snapshot(repo).apps.single().artwork)
+        assertEquals(entry, cache.snapshot(repo).apps.single())
+    }
+
+    @Test fun optionalArtworkCannotBlockAValidCatalogOrRelaxApkValidation() {
+        val data = JSONObject(packages)
+        val metadata = data.getJSONObject("org.example.app").getJSONObject("metadata")
+        metadata.put("icon", "example.png").put("screenshots", "bad")
+        fun parse() = fullFdroidProjection { """{"repo":{"timestamp":123},"packages":$data}""".reader() }
+        val index = FdroidCachedIndex(123, hash, parse())
+        assertTrue(index.reduced)
+        val app = index.snapshot(repo).apps.single()
+        assertEquals("icons-640/example.png", app.artwork.icon?.path)
+        assertTrue(app.artwork.screenshots.isEmpty())
+        assertEquals(hash, app.versions.single().sha256)
+        data.getJSONObject("org.example.app").getJSONObject("versions").getJSONObject(hash)
+            .getJSONObject("file").put("size", "invalid")
+        assertThrows(Problem::class.java) { parse() }
+    }
+
+    @Test fun previousCacheHasNoArtworkAndNeedsFullRefresh() {
+        val old = parseFdroidCache("""{"projectionVersion":2,"timestamp":123,"indexHash":"$hash","packages":$packages}""".reader())
+        assertFalse(old.completeProjection)
+        val app = old.snapshot(repo).apps.single()
+        assertEquals(Artwork(), app.artwork)
+        assertEquals(1797225600000L, app.lastUpdated)
+        assertTrue(app.versions.single().preview)
     }
 
     @Test fun oldProjectionIsReadableAndDoesNotInferFromName() {

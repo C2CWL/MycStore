@@ -60,7 +60,7 @@ internal fun ChangelogViewer(name: String, entries: List<VersionEntry>, local: I
                         verticalArrangement = Arrangement.spacedBy(9.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Box(Modifier.weight(1f)) { VersionHeading(entry, false, installed) }
-                            TextLine(p.releaseTime(entry), 11, p.muted)
+                            releaseTime(entry)?.let { TextLine(it, 11, p.muted) }
                         }
                         val original = entry.release.notes
                         if (original.isBlank()) Hint(p.t("该版本没有更新日志。", "No notes for this version."))

@@ -30,7 +30,7 @@ internal fun infoLinks(kind: String, address: String, website: String?, issueTra
 @Composable
 internal fun DetailInfo(
     model: StoreModel, source: Source, app: FdroidApp?, trusted: Boolean, wrongSigner: Boolean,
-    installed: Boolean, changelog: () -> Unit
+    installed: Boolean, changelog: (() -> Unit)?
 ) {
     val p = colors.current
     val context = LocalContext.current
@@ -48,20 +48,22 @@ internal fun DetailInfo(
         TextLine(p.t("应用介绍", "About this app"), 17, bold = true)
         TextLine(app.summary, 15)
     }
+    if (links.website == null && links.issues == null && changelog == null && !trusted) return
     Column(Modifier.fillMaxWidth().panel().padding(horizontal = 15.dp, vertical = 5.dp)) {
-        if (kind != "JSON") {
-            val website = links.website
-            InfoRow(14, p.t("网站", "Website"), website?.removePrefix("https://") ?: p.t("未找到网站", "No website found"),
-                external = true, click = if (website == null) null else ({ open(website) }))
-            InfoDivider()
+        links.website?.let { url ->
+            InfoRow(14, p.t("网站", "Website"), url.removePrefix("https://"), external = true) { open(url) }
         }
         links.issues?.let { url ->
+            if (links.website != null) InfoDivider()
             InfoRow(12, p.t("问题追踪器", "Issue tracker"), url.removePrefix("https://"), external = true) { open(url) }
-            InfoDivider()
         }
-        InfoRow(11, p.t("更新日志", "Changelog"), p.t("在应用内查看，可翻译", "Read and translate in the app"), click = changelog)
+        val hasLinks = links.website != null || links.issues != null
+        if (changelog != null) {
+            if (hasLinks) InfoDivider()
+            InfoRow(11, p.t("更新日志", "Changelog"), p.t("在应用内查看，可翻译", "Read and translate in the app"), click = changelog)
+        }
         if (trusted) {
-            InfoDivider()
+            if (hasLinks || changelog != null) InfoDivider()
             InfoRow(9, p.t("签名证书", "Signing certificate"), when {
                 wrongSigner -> p.t("不匹配：已安装的应用使用其他证书签名", "Mismatch · installed app uses another certificate")
                 installed -> p.t("匹配：已安装的应用使用此证书签名", "Match · installed app uses this certificate")

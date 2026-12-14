@@ -80,3 +80,18 @@ internal fun linkChoices(raw: String): List<LinkChoice> {
     } ?: return emptyList()
     return listOf(app, LinkChoice("JSON", url))
 }
+
+internal fun recentlyUpdated(apps: List<FdroidApp>, selected: Map<String, String>): List<FdroidApp> =
+    apps.asSequence().filter { app ->
+        val key = selected[app.packageName]
+        app.lastUpdated != null && (key == null || (fdroidRepoId(key) == app.repo.id && fdroidPackage(key) == app.packageName))
+    }.sortedByDescending { it.lastUpdated }.distinctBy { it.packageName }.take(6).toList()
+
+internal fun Source.quickAsset(release: Release, local: Identity?): Asset? {
+    if (error.isNotEmpty() || !candidate(this, release) || knownDowngrade(release, local)) return null
+    if (pkg.isNotEmpty() && (signer.isEmpty() || (local != null && signer != local.signer))) return null
+    val file = release.files.singleOrNull { pkg.isEmpty() || variant(it.name, release.tag) == variant } ?: return null
+    if (fdroidPackage(key) != null && (!validSignedAsset(file) ||
+            (local != null && !matchesSigner(file.signers, local.signer)))) return null
+    return file
+}
