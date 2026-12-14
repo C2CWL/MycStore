@@ -1,5 +1,7 @@
 package com.c2cwl.mycstore
 
+import androidx.datastore.preferences.core.stringSetPreferencesKey
+
 private val protectedPaths = listOf("/priv-app/", "/framework/", "/vendor/", "/odm/", "/oem/")
 private val variants = setOf("gh", "github", "fdroid", "foss", "dev", "debug", "play", "beta", "lite", "pro", "free")
 private val genericNames = setOf("com", "org", "net", "dev", "github", "android", "app", "apps", "application")
@@ -24,7 +26,47 @@ internal fun basePackage(pkg: String): String? = pkg.substringBeforeLast('.').ta
     '.' in it && pkg.substringAfterLast('.') in variants
 }
 
-internal data class LocalApp(val pkg: String, val name: String, val signer: String)
+internal data class LocalApp(val pkg: String, val name: String, val signer: String = "")
+
+internal fun filterScanApps(apps: List<LocalApp>, query: String): List<LocalApp> {
+    val term = query.trim()
+    return if (term.isEmpty()) apps else apps.filter {
+        it.name.contains(term, ignoreCase = true) || it.pkg.contains(term, ignoreCase = true)
+    }
+}
+
+internal val scanSourcesKey = stringSetPreferencesKey("scan_sources")
+internal const val SCAN_GITHUB = "github"
+
+internal data class ScanSources(val offline: List<FdroidRepo>, val github: Boolean) {
+    val ids = buildSet {
+        offline.forEach { add(it.id) }
+        if (github) add(SCAN_GITHUB)
+    }
+}
+
+internal fun FdroidUiState.hasScanCache(repo: FdroidRepo) = (timestamps[repo.id] ?: 0L) > 0L
+
+// A missing preference follows the available caches. An explicit empty set stays empty.
+internal fun FdroidUiState.scanSources(saved: Set<String>?): ScanSources = ScanSources(
+    repos.filter { hasScanCache(it) && (saved == null || it.id in saved) },
+    SCAN_GITHUB in saved.orEmpty()
+)
+
+internal data class ScanSelection(val packages: Set<String> = emptySet()) {
+    val count get() = packages.size
+    fun canFind(sources: ScanSources) = count > 0 && sources.ids.isNotEmpty()
+
+    fun change(apps: List<LocalApp>, checked: Boolean): ScanSelection {
+        val affected = apps.mapTo(mutableSetOf()) { it.pkg }
+        return ScanSelection(if (checked) packages + affected else packages - affected)
+    }
+
+    fun retainAvailable(apps: List<LocalApp>) = ScanSelection(selectedApps(apps).mapTo(mutableSetOf()) { it.pkg })
+
+    fun selectedApps(apps: List<LocalApp>) = apps.filter { it.pkg in packages }
+}
+
 internal data class ScanCandidate(val repo: FdroidRepo, val pkg: String, val signers: List<List<String>>)
 internal enum class ScanGroup { Signed, Review, Github, Missing }
 
@@ -56,8 +98,11 @@ internal fun matchScan(local: LocalApp, index: Map<String, List<ScanCandidate>>)
 internal const val SCAN_SEARCH_LIMIT = 20
 private const val SEARCH_TTL = 7 * 24 * 60 * 60_000L
 
-internal fun nextGithubBatch(rows: List<ScanRow>, searched: Set<String>) = rows.asSequence()
-    .filter { it.group == ScanGroup.Missing && it.local.pkg !in searched }.take(SCAN_SEARCH_LIMIT).toList()
+internal fun ScanSources.nextGithubBatch(rows: List<ScanRow>, searched: Set<String>): List<ScanRow> {
+    if (!github) return emptyList()
+    return rows.asSequence().filter { it.group == ScanGroup.Missing && it.local.pkg !in searched }
+        .take(SCAN_SEARCH_LIMIT).toList()
+}
 
 internal fun scanCacheFresh(saved: Long, now: Long) = now - saved in 0 until SEARCH_TTL
 

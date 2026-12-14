@@ -37,6 +37,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.filterNotNull
 import java.text.DateFormat
 import java.util.Date
 
@@ -95,6 +96,17 @@ fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consu
     var homePackage by rememberSaveable { mutableStateOf("") }
     var adding by rememberSaveable { mutableStateOf(false) }
     var scanning by rememberSaveable { mutableStateOf(false) }
+    val scanSelection = remember { mutableStateOf(ScanSelection()) }
+    var editedScanIds by remember { mutableStateOf<Set<String>?>(null) }
+    val scanIds = editedScanIds ?: prefs[scanSourcesKey]
+    val scanSources = remember(catalog.repos, catalog.timestamps, scanIds) { catalog.scanSources(scanIds) }
+    LaunchedEffect(catalog.initialized, scanIds, scanSources) {
+        if (catalog.initialized && scanIds != null && scanIds != scanSources.ids) editedScanIds = scanSources.ids
+    }
+    // Keep writes ordered across rapid taps and closing the picker.
+    LaunchedEffect(model) {
+        snapshotFlow { editedScanIds }.filterNotNull().collect { model.setting(scanSourcesKey, it).join() }
+    }
     var search by rememberSaveable { mutableStateOf("") }
     var route by rememberSaveable(stateSaver = listSaver<StoreRoute, Any>(
         save = { listOf(it.tab, it.detailKey, it.origin) },
@@ -166,7 +178,7 @@ fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consu
     CompositionLocalProvider(colors provides p, catalogApps provides entries,
         inspectedPackages provides inspectedBySource, iconEpoch provides epoch) {
         if (scanning) {
-            ScanScreen(model, catalog) { scanning = false }
+            ScanScreen(model, catalog, scanSelection, scanSources, { editedScanIds = it }) { scanning = false }
             return@CompositionLocalProvider
         }
         if (route.tab == 0) CatalogSelection(model, catalog, homePackage, { homePackage = "" }, { key ->
@@ -269,7 +281,7 @@ fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consu
                                                 StoreIcon(8, p.tintInk, Modifier.size(28.dp))
                                                 Column(Modifier.weight(1f)) {
                                                     TextLine(p.t("扫描本机应用", "Scan installed apps"), 17, p.tintInk, true)
-                                                    Hint(p.t("离线查找更新来源，核对签名", "Find sources offline and compare signers"))
+                                                    Hint(p.t("先选应用和搜索来源，再查找匹配项", "Choose apps and sources to search"))
                                                 }
                                                 TextLine("›", 24, p.tintInk)
                                             }

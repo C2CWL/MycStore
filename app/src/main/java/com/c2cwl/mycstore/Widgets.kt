@@ -112,12 +112,12 @@ internal fun Modifier.panel(radius: Int = 22, fill: Color = colors.current.surfa
 }
 
 @Composable
-internal fun Modifier.press(click: () -> Unit, label: String? = null): Modifier {
+internal fun Modifier.press(click: () -> Unit, label: String? = null, enabled: Boolean = true): Modifier {
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) .975f else 1f, label = "press")
     return graphicsLayer { scaleX = scale; scaleY = scale }
-        .clickable(source, LocalIndication.current, role = Role.Button, onClickLabel = label, onClick = click)
+        .clickable(source, LocalIndication.current, enabled = enabled, role = Role.Button, onClickLabel = label, onClick = click)
 }
 
 @Composable fun Card(content: @Composable ColumnScope.() -> Unit) {
@@ -126,16 +126,18 @@ internal fun Modifier.press(click: () -> Unit, label: String? = null): Modifier 
 }
 
 @Composable fun Button(label: String, modifier: Modifier = Modifier, danger: Boolean = false,
-                       active: Boolean = false, tint: Boolean = false, icon: Int? = null, click: () -> Unit) {
+                       active: Boolean = false, tint: Boolean = false, icon: Int? = null,
+                       enabled: Boolean = true, click: () -> Unit) {
     val p = colors.current
-    val color = when { danger -> p.danger; active -> p.btnInk; tint -> p.tintInk; else -> p.ink }
+    val color = when { !enabled -> p.muted; danger -> p.danger; active -> p.btnInk; tint -> p.tintInk; else -> p.ink }
     val fill = when {
+        !enabled -> SolidColor(p.surface2)
         danger -> SolidColor(p.dangerBg)
         active -> Brush.linearGradient(listOf(p.accent, p.accent2))
         tint -> SolidColor(p.tint)
         else -> SolidColor(p.surface2)
     }
-    Row(modifier.press(click).clip(RoundedCornerShape(24.dp)).background(fill)
+    Row(modifier.press(click, enabled = enabled).clip(RoundedCornerShape(24.dp)).background(fill)
         .heightIn(min = 48.dp).widthIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically) {

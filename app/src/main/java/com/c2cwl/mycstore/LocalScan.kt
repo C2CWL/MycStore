@@ -2,6 +2,7 @@ package com.c2cwl.mycstore
 
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -11,7 +12,7 @@ import org.json.JSONObject
 
 internal data class ScanCatalog(val entries: Map<String, FdroidApp>, val candidates: List<ScanCandidate>)
 
-// Limit the normal validated snapshot to visible packages. Missing certificates are display-only
+// Limit the normal validated snapshot to requested packages. Missing certificates are display-only
 // hints from the signed projection, never versions that can be selected, saved or downloaded.
 internal fun FdroidCachedIndex.scanCatalog(repo: FdroidRepo, wanted: Set<String>): ScanCatalog {
     val packages = projection.getJSONObject("packages")
@@ -35,29 +36,70 @@ internal fun FdroidCachedIndex.scanCatalog(repo: FdroidRepo, wanted: Set<String>
 
 internal data class ScanResult(val rows: List<ScanRow>, val missingRepos: Int, val unreadableRepos: Int)
 
-@Suppress("DEPRECATION")
-internal suspend fun scanInstalled(context: Context, includeSystem: Boolean): ScanResult = withContext(Dispatchers.IO) {
+private suspend fun scanSubscriptions(context: Context): Set<String> {
     val dao = context.records()
-    val subscribed = subscribedPackages(dao.sources(), dao.watchInspected().first())
+    return subscribedPackages(dao.sources(), dao.watchInspected().first())
+}
+
+private fun ApplicationInfo.eligible(self: String, subscribed: Set<String>, includeSystem: Boolean) =
+    includePackage(packageName, self, subscribed,
+        flags and ApplicationInfo.FLAG_SYSTEM != 0, flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP != 0,
+        sourceDir.orEmpty(), includeSystem)
+
+@Suppress("DEPRECATION")
+internal suspend fun listScanApps(context: Context, includeSystem: Boolean): List<LocalApp> = withContext(Dispatchers.IO) {
+    val subscribed = scanSubscriptions(context)
     val pm = context.packageManager
-    val visible = pm.getInstalledApplications(0).filter { info ->
-        includePackage(info.packageName, context.packageName, subscribed,
-            info.flags and ApplicationInfo.FLAG_SYSTEM != 0, info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP != 0,
-            info.sourceDir.orEmpty(), includeSystem)
+    pm.getInstalledApplications(0).mapNotNull { info ->
+        ensureActive()
+        if (!info.eligible(context.packageName, subscribed, includeSystem)) return@mapNotNull null
+        val pkg = info.packageName
+        val name = runCatching { pm.getApplicationLabel(info).toString().trim() }.getOrNull().orEmpty().ifBlank { pkg }
+        LocalApp(pkg, name)
+    }.sortedWith(compareBy<LocalApp> { it.name.lowercase() }.thenBy { it.pkg })
+}
+
+@Suppress("DEPRECATION")
+internal suspend fun scanInstalled(
+    context: Context, includeSystem: Boolean, selected: List<LocalApp>, sources: ScanSources
+): ScanResult = withContext(Dispatchers.IO) {
+    require(selected.isNotEmpty() && sources.ids.isNotEmpty())
+    val subscribed = scanSubscriptions(context)
+    // A rescan may follow a subscription, uninstall or change in package visibility.
+    val targets = selected.filter { app ->
+        ensureActive()
+        try {
+            context.packageManager.getApplicationInfo(app.pkg, 0).eligible(context.packageName, subscribed, includeSystem)
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        }
+    }
+    sources.matchTargets(targets, subscribed + context.packageName,
+        load = { repo, wanted -> FdroidCatalog.cachedForScan(context, repo, wanted) },
+        // installed() hashes all current signers, excluding historical rotation keys.
+        signer = { app -> runCatching { installed(context, app.pkg)?.signer }.getOrNull().orEmpty() })
+}
+
+internal suspend fun ScanSources.matchTargets(
+    targets: List<LocalApp>, excluded: Set<String>,
+    load: suspend (FdroidRepo, Set<String>) -> ScanCatalog?, signer: (LocalApp) -> String
+): ScanResult {
+    if (targets.isEmpty() || offline.isEmpty()) {
+        return ScanResult(targets.map { ScanRow(it, ScanGroup.Missing) }, 0, 0)
     }
     val wanted = buildSet {
-        for (info in visible) {
-            add(info.packageName)
-            basePackage(info.packageName)?.takeUnless { it in subscribed || it == context.packageName }?.let { add(it) }
+        for (app in targets) {
+            add(app.pkg)
+            basePackage(app.pkg)?.takeUnless { it in excluded }?.let { add(it) }
         }
     }
     var missing = 0
     var unreadable = 0
     val candidates = mutableListOf<ScanCandidate>()
-    for (repo in FdroidCatalog.repos(context)) {
-        ensureActive()
+    for (repo in offline) {
+        currentCoroutineContext().ensureActive()
         try {
-            val catalog = FdroidCatalog.cachedForScan(context, repo, wanted)
+            val catalog = load(repo, wanted)
             if (catalog == null) missing++ else candidates.addAll(catalog.candidates)
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
@@ -65,13 +107,9 @@ internal suspend fun scanInstalled(context: Context, includeSystem: Boolean): Sc
         }
     }
     val index = candidates.groupBy { it.pkg }
-    val rows = visible.map { info ->
-        ensureActive()
-        val pkg = info.packageName
-        val name = runCatching { pm.getApplicationLabel(info).toString().trim() }.getOrNull().orEmpty().ifBlank { pkg }
-        // installed() hashes apkContentsSigners (all current signers), excluding historical rotation keys.
-        val signer = runCatching { installed(context, pkg)?.signer }.getOrNull().orEmpty()
-        matchScan(LocalApp(pkg, name, signer), index)
-    }.sortedWith(compareBy<ScanRow> { it.local.name.lowercase() }.thenBy { it.local.pkg })
-    ScanResult(rows, missing, unreadable)
+    val rows = targets.map { app ->
+        currentCoroutineContext().ensureActive()
+        matchScan(app.copy(signer = signer(app)), index)
+    }
+    return ScanResult(rows, missing, unreadable)
 }
