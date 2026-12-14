@@ -13,7 +13,12 @@ internal fun canExpediteDownload(state: String, error: String) =
     state == "retry" && (error == "network" || error.isEmpty())
 
 internal fun downloadNetworkError(e: Exception) =
-    e is IOException && e !is Problem && !(e is Temporary && e.reason == "limit")
+    e is IOException && e !is Problem
+
+internal fun limitDelaySeconds(stalls: Int, waitMillis: Long): Long {
+    val bounded = waitMillis.coerceIn(0L, 6 * 3600_000L)
+    return maxOf(networkRetryDelaySeconds(stalls), (bounded + 999) / 1000)
+}
 
 internal fun segmentStalls(previous: Int, advanced: Boolean) = if (advanced) 0 else previous + 1
 

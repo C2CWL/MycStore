@@ -43,17 +43,23 @@ internal suspend fun foregroundChecks(context: Context) {
     var due = false
     context.settings.edit {
         val time = now()
-        due = shouldCheckOnForeground(it[automatic] == true, it[lastSuccessKey] ?: 0L, it[lastAttemptKey] ?: 0L, time)
+        due = shouldCheckOnForeground(automaticEnabled(it), it[lastSuccessKey] ?: 0L, it[lastAttemptKey] ?: 0L, time)
         if (due) it[lastAttemptKey] = time
     }
     if (due) dispatchChecks(context, context.records().sources(), "foreground")
 }
 
-internal suspend fun dispatchChecks(context: Context, rows: List<Source>, trigger: String) {
+internal suspend fun dispatchChecks(context: Context, rows: List<Source>, trigger: String, all: Boolean = trigger != "manual") {
     val selected = preferredSources(context.settings.data.first())
-    if (trigger != "foreground") context.settings.edit { it[lastAttemptKey] = now() }
+    val active = rows.filter { it.allowedUpdate(selected) }
+    // Independent workers can retry for hours. Report dispatch start, never a single row's finish.
+    if (active.isNotEmpty()) context.settings.edit {
+        val time = now()
+        if (all) it[fullRound] = time
+        if (trigger != "foreground") it[lastAttemptKey] = time
+    }
     val manual = trigger == "manual"
-    for ((group, members) in checkGroups(rows.filter { it.allowedUpdate(selected) })) {
+    for ((group, members) in checkGroups(active)) {
         // Detail checks must not replace a pending check of the whole repository.
         val key = if (manual && rows.size == 1) members.single().key else group
         checkStep(context, trigger, key) { checkLater(context, key, trigger, manual) }

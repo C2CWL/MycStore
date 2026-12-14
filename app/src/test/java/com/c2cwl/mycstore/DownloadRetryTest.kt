@@ -81,12 +81,19 @@ class DownloadRetryTest {
         }
     }
 
-    @Test fun limitsAndProblemsKeepOriginalPolicy() {
+    @Test fun limitsRespectServerWaitAndNormalBackoff() {
+        assertEquals(10L, limitDelaySeconds(0, 0L))
+        assertEquals(300L, limitDelaySeconds(30, 1000L))
+        assertEquals(61L, limitDelaySeconds(1, 60_001L))
+        assertEquals(21600L, limitDelaySeconds(1, Long.MAX_VALUE))
+    }
+
+    @Test fun limitsRetryIndefinitelyButProblemsStillFail() {
         val state = DownloadRetry(0, 1, 10)
         val limit = Temporary("limit")
-        assertFalse(downloadNetworkError(limit))
+        assertTrue(downloadNetworkError(limit))
         assertTrue(state.shouldRetry(limit, 4))
-        assertFalse(state.shouldRetry(limit, 5))
+        assertTrue(state.shouldRetry(limit, Int.MAX_VALUE))
         for (error in listOf(Problem("space"), Problem("hash"), IllegalStateException())) {
             assertFalse(downloadNetworkError(error))
             assertFalse(DownloadRetry(0, 1).shouldRetry(error, 0))

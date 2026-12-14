@@ -28,8 +28,13 @@ internal fun Context.downloadOffline() =
     getSystemService(ConnectivityManager::class.java)?.connection()?.second
 
 class DownloadApplication : Application() {
+    internal var hadLibrary = false
+        private set
+
     override fun onCreate() {
         super.onCreate()
+        // Snapshot before watchTasks opens Room, even on a brand-new installation.
+        hadLibrary = getDatabasePath("library.db").exists()
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             records().watchTasks().map { tasks ->
                 tasks.any { it.state in listOf("queued", "running", "retry") }

@@ -12,13 +12,13 @@ import androidx.compose.runtime.setValue
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<StoreModel>()
-    private var downloadsIntent by mutableStateOf<Intent?>(null)
+    private var notificationIntent by mutableStateOf<Intent?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        downloadsIntent = intent.takeIf { it.action == SHOW_DOWNLOADS }
-        setContent { Library(model, intent.action, downloadsIntent) }
+        if (savedInstanceState == null) handleNotification(intent)
+        setContent { Library(model, intent.action, notificationIntent) { notificationIntent = null } }
     }
     override fun onStart() {
         super.onStart()
@@ -28,6 +28,10 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.action == SHOW_DOWNLOADS) downloadsIntent = intent
+        handleNotification(intent)
+    }
+
+    private fun handleNotification(intent: Intent) {
+        if (intent.action == SHOW_DOWNLOADS || intent.action == SHOW_DETAIL) notificationIntent = intent
     }
 }
