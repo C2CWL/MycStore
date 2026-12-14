@@ -1,7 +1,13 @@
 package com.c2cwl.mycstore
 
 import android.Manifest
+import android.app.NotificationManager
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.provider.Settings
 import android.os.Build
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.*
 import androidx.compose.animation.animateColorAsState
@@ -40,7 +46,19 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
     val p = colors.current
     val vault by model.vaultInfo.collectAsStateWithLifecycle()
     val pending by model.pending.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val dismissed by model.notificationDismissed.collectAsStateWithLifecycle()
+    fun needsPermission() = Build.VERSION.SDK_INT >= 33 &&
+        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+    fun allowed() = !needsPermission() &&
+        context.getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() == true
+    var notifications by remember { mutableStateOf(allowed()) }
+    LifecycleResumeEffect(context) {
+        notifications = allowed()
+        onPauseOrDispose { }
+    }
     val permission = rememberLauncherForActivityResult(RequestPermission()) {
+        notifications = allowed()
         if (!it) model.message.value = p.t("通知未授权，仍可在下载页查看", "Notifications denied · check Downloads")
     }
     val create = rememberLauncherForActivityResult(CreateDocument("application/json")) { uri ->
@@ -69,10 +87,40 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
         SettingsGroup(p.t("更新与安装", "Updates & installation")) {
             SettingsToggle(
                 p.t("自动检查更新", "Check for updates automatically"),
-                p.t("每 12 小时联网检查订阅。", "Check subscriptions online every 12 hours."),
-                prefs[automatic] == true
+                p.t("按设定间隔联网检查订阅。", "Check subscriptions online at the selected interval."),
+                automaticEnabled(prefs)
             ) { model.setting(automatic, it) }
             PrereleaseSettings(model, prefs)
+            SettingsDivider()
+            SettingChoice(11, p.t("检查间隔", "Check interval"),
+                intervalHours.map { p.t("$it 小时", "$it h") },
+                intervalHours.indexOf(intervalHours(prefs[checkInterval]))) {
+                model.setting(checkInterval, intervalHours[it])
+            }
+            SettingsContent {
+                Hint(p.t("回到应用时补查：打开或回到 MycStore 时，如果距上次成功检查超过约 1 小时，会自动再查一次。",
+                    "When automatic checks are on, opening or returning to MycStore checks again if the last success was over an hour ago."))
+                if (automaticEnabled(prefs) && !notifications && !dismissed) {
+                    Column(Modifier.fillMaxWidth().panel(18, p.tint).padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextLine(p.t("还不能发送更新提醒", "Update alerts are blocked"), 16, p.tintInk, true)
+                        Hint(p.t("自动检查已开启，但系统没有允许 MycStore 发送通知。允许后，发现新版本时会在通知栏提醒你。",
+                            "Automatic checks are on. Allow MycStore to send notifications to hear about new releases."))
+                        SettingsActions {
+                            Button(p.t("暂不", "Not now")) { model.notificationDismissed.value = true }
+                            Button(p.t("允许通知", "Allow notifications"), active = true) {
+                                if (needsPermission() && model.notificationRequested.compareAndSet(false, true)) {
+                                    permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                                    runCatching { context.startActivity(intent) }.onFailure { model.message.value = "service" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (Build.VERSION.SDK_INT >= 33) {
                 SettingsDivider()
                 SettingsContent {

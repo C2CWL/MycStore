@@ -17,6 +17,9 @@ import org.json.JSONObject
 
 class StoreModel(private val app: Application) : AndroidViewModel(app) {
     val dao = app.records()
+    val inspected = dao.watchInspected()
+    val notificationDismissed = MutableStateFlow(false)
+    val notificationRequested = MutableStateFlow(false)
     val tasks = dao.watchTasks()
     val prefs = app.settings.data
     val message = MutableStateFlow("")
@@ -58,22 +61,35 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
         catch (e: Exception) { message.value = e.reason() }
     }
 
-    init {
-        action {
-            checkStep(app, "foreground", "migrate") { migrate(app, dao) }
-            checkStep(app, "foreground", "maintain") { maintain(app) }
-            val saved = prefs.first()
-            schedule(app, saved[automatic] == true)
-            if (saved[shizuku] == true && saved[installer] == null) app.settings.edit {
-                if (it[installer] == null) it[installer] = "auto"
-            }
+    private val settingLock = Mutex()
+    private val startup = action {
+        // Preserve explicit choices. An existing DB (even empty), legacy subscriptions,
+        // or any saved preference means an untouched switch previously meant off.
+        val used = (app as? DownloadApplication)?.hadLibrary != false ||
+            app.getSharedPreferences("sources", 0).contains("repos")
+        var initialized = false
+        val saved = app.settings.edit {
+            initialized = it[automatic] == null
+            if (initialized) it[automatic] = initialAutomatic(it, used)
         }
+        schedule(app, saved, initialized)
+        checkStep(app, "foreground", "migrate") { migrate(app, dao) }
+        checkStep(app, "foreground", "maintain") { maintain(app) }
+        if (saved[shizuku] == true && saved[installer] == null) app.settings.edit {
+            if (it[installer] == null) it[installer] = "auto"
+        }
+    }
+
+    init {
         action { readVault() }
     }
 
     fun <T> setting(key: Preferences.Key<T>, value: T) = action {
-        val saved = app.settings.edit { it[key] = value }
-        if (key == automatic) schedule(app, saved[automatic] == true)
+        startup.join()
+        settingLock.withLock {
+            val saved = app.settings.edit { it[key] = value }
+            if (key == automatic || key == checkInterval) schedule(app, saved, true)
+        }
     }
 
     internal fun loadVersions(source: Source, retry: Boolean = false) = action {
@@ -282,10 +298,18 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun ignore(source: Source, tag: String) = action { dao.ignore(source.key, tag) }
-    fun onForeground() = action { foregroundChecks(app) }
+    fun onForeground() = action { startup.join(); foregroundChecks(app) }
 
-    fun check(rows: List<Source>) = action {
-        dispatchChecks(app, rows, "manual")
+    fun unlockSource(pkg: String, missing: String) = action {
+        sourceSwitch.withLock {
+            val key = stringPreferencesKey("update-source:$pkg")
+            app.settings.edit { if (it[key] == missing) it.remove(key) }
+            dispatchChecks(app, dao.sources().filter { it.updatePackage() == pkg }, "manual")
+        }
+    }
+
+    fun check(rows: List<Source>, all: Boolean = false) = action {
+        dispatchChecks(app, rows, "manual", all)
         message.value = "checking"
     }
     fun cancel(task: Transfer) = action { discard(app, task) }

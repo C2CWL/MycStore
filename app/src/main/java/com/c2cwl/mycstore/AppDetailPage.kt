@@ -67,20 +67,23 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
     }
     val candidateVerified = boundFile != null && source.verifiedTag == release.tag &&
         source.verifiedCode >= 0 && checkedFile == boundFile
+    val signedCode = if (fdroidPackage(source.key) != null) release?.tag?.toLongOrNull() else null
+    val comparableCode = signedCode ?: source.verifiedCode.takeIf { candidateVerified }
     val releaseStatus = when {
         release == null -> p.t("尚未获取版本", "No release fetched")
         ignored -> p.t("已忽略这个版本", "Release ignored")
         wrongSigner -> p.t("本机签名与绑定不符", "Installed signer mismatch")
-        !candidateVerified || local == null -> p.t("以 APK 校验结果为准", "Verify the APK to compare versions")
-        source.verifiedCode > local.code -> p.t("已确认有更新", "Verified update available")
-        source.verifiedCode == local.code -> p.t("与已安装版本一致", "Same as installed")
+        comparableCode == null || local == null -> p.t("以 APK 校验结果为准", "Verify the APK to compare versions")
+        signedCode != null && signedCode > local.code -> p.t("可升级", "Upgrade available")
+        comparableCode > local.code -> p.t("已确认有更新", "Verified update available")
+        comparableCode == local.code -> p.t("与已安装版本一致", "Same as installed")
         else -> p.t("此版本低于已安装版本", "Older than installed")
     }
     val installLabel = when {
         installation.loading -> p.t("正在读取…", "Checking…")
         packageName == null -> p.t("尚未绑定包名", "Package not bound")
         local != null -> local.name.ifBlank { p.t("已安装", "Installed") }
-        installation.unavailable || Build.VERSION.SDK_INT >= 30 -> p.t("无法确认", "Unknown")
+        installation.unavailable || Build.VERSION.SDK_INT >= 30 -> p.t("安装状态未知（包可见性受限）", "Unknown (limited package visibility)")
         else -> p.t("未安装", "Not installed")
     }
     val heroTitle = source.displayName()
@@ -127,8 +130,8 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
                     TextLine(release?.tag ?: "—", 21, p.accent, true)
                     Chip(releaseStatus, when {
                         wrongSigner -> Tone.Bad
-                        ignored || !candidateVerified || local == null -> Tone.Mute
-                        source.verifiedCode < local.code -> Tone.Warn
+                        ignored || comparableCode == null || local == null -> Tone.Mute
+                        comparableCode < local.code -> Tone.Warn
                         else -> Tone.Ok
                     })
                 }

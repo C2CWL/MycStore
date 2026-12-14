@@ -1,7 +1,9 @@
 <resources>
     <string name="discover">发现应用</string>
     <string name="apps">我的订阅</string>
-    <string name="download_channel">安装包下载</string>
+    <string name="download_channel">下载进度</string>
+    <string name="update_channel">更新提醒</string>
+    <string name="done_channel">下载完成</string>
     <string name="download_preparing">正在准备下载…</string>
     <string name="download_verifying">正在校验安装包…</string>
     <string name="download_pause">暂停</string>

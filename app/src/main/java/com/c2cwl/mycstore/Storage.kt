@@ -73,6 +73,8 @@ abstract class Records {
     abstract suspend fun verified(key: String, file: String, tag: String, code: Long)
     @Query("DELETE FROM Source WHERE `key`=:key") abstract suspend fun remove(key: String)
     @Query("DELETE FROM Revision WHERE source=:key") abstract suspend fun clearHistory(key: String)
+    @Query("SELECT * FROM Revision WHERE code IS NOT NULL")
+    abstract fun watchInspected(): Flow<List<Revision>>
     @Query("SELECT * FROM Revision WHERE source=:key ORDER BY seen DESC LIMIT 10")
     abstract fun history(key: String): Flow<List<Revision>>
     @Insert(onConflict = OnConflictStrategy.IGNORE) abstract suspend fun record(row: Revision)

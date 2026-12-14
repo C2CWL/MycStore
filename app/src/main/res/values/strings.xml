@@ -2,7 +2,9 @@
     <color name="brand">#1759C7</color>
     <string name="discover">Discover</string>
     <string name="apps">My apps</string>
-    <string name="download_channel">APK downloads</string>
+    <string name="download_channel">Download progress</string>
+    <string name="update_channel">Update alerts</string>
+    <string name="done_channel">Completed downloads</string>
     <string name="download_preparing">Preparing download…</string>
     <string name="download_verifying">Verifying APK…</string>
     <string name="download_pause">Pause</string>

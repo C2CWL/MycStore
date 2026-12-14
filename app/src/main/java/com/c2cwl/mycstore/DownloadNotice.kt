@@ -27,6 +27,14 @@ private const val PAUSE_DOWNLOAD = "com.c2cwl.mycstore.PAUSE_DOWNLOAD"
 private const val CHANNEL = "apk_download_progress"
 private fun noticeTag(taskId: String, work: UUID) = "download:$taskId:$work"
 
+internal suspend fun notificationContext(context: Context): Context {
+    val languageCode = when (context.settings.data.first()[language]) { 1 -> "zh"; 2 -> "en"; else -> null }
+    return if (languageCode == null) context else
+        context.createConfigurationContext(Configuration(context.resources.configuration).apply {
+            setLocale(Locale.forLanguageTag(languageCode))
+        })
+}
+
 internal class DownloadNotice private constructor(
     private val context: Context, private val manager: NotificationManager,
     private val task: Transfer, work: UUID
@@ -82,11 +90,7 @@ internal class DownloadNotice private constructor(
                 context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return null
             val manager = context.getSystemService(NotificationManager::class.java) ?: return null
             if (!manager.areNotificationsEnabled()) return null
-            val languageCode = when (context.settings.data.first()[language]) { 1 -> "zh"; 2 -> "en"; else -> null }
-            val textContext = if (languageCode == null) context else
-                context.createConfigurationContext(Configuration(context.resources.configuration).apply {
-                    setLocale(Locale.forLanguageTag(languageCode))
-                })
+            val textContext = notificationContext(context)
             manager.createNotificationChannel(NotificationChannel(CHANNEL,
                 textContext.getString(R.string.download_channel), NotificationManager.IMPORTANCE_LOW))
             return DownloadNotice(textContext, manager, task, work)
