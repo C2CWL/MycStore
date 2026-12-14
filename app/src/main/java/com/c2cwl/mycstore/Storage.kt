@@ -97,6 +97,18 @@ abstract class Records {
         insert(task)
         return true
     }
+    // An explicit selection is tied to the exact release and file from the detail cache.
+    @Transaction
+    open suspend fun enqueueListed(task: Transfer, listed: Release): Boolean {
+        val current = source(task.source) ?: return false
+        val file = task.asset()
+        if (!candidate(current, listed) || task.tag != listed.tag || file !in listed.files ||
+            busy(task.source, task.tag) > 0) return false
+        if (current.pkg.isNotEmpty() && variant(file.name, listed.tag) != current.variant) return false
+        if (fdroidPackage(task.source) != null && !validSignedAsset(file)) return false
+        insert(task)
+        return true
+    }
     // The caller verifies this explicit version against the pinned repository cache.
     @Transaction
     open suspend fun enqueueRepoVersion(task: Transfer): Boolean {
@@ -156,6 +168,14 @@ abstract class LibraryDb : RoomDatabase() {
                 .addMigrations(upgrade, downloadUpgrade).build().also { db = it }
         }
     }
+}
+
+// A successful check may find no eligible version. Do not keep advertising a stale candidate.
+internal suspend fun Records.saveSelection(key: String, release: Release?) {
+    if (release != null) return save(key, release)
+    val previous = if (fdroidPackage(key) == null) null else source(key)?.release?.takeIf { it.isNotEmpty() }
+    val retained = previous?.let { decode(it).copy(suppressed = true).encode() }
+    updateRelease(key, retained.orEmpty(), now())
 }
 
 fun Context.records() = LibraryDb.open(this).records()

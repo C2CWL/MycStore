@@ -72,6 +72,7 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
                 p.t("每 12 小时联网检查订阅。", "Check subscriptions online every 12 hours."),
                 prefs[automatic] == true
             ) { model.setting(automatic, it) }
+            PrereleaseSettings(model, prefs)
             if (Build.VERSION.SDK_INT >= 33) {
                 SettingsDivider()
                 SettingsContent {

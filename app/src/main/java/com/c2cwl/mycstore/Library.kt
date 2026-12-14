@@ -377,10 +377,11 @@ private fun Discover(model: StoreModel, sources: List<Source>, apps: (String) ->
                     TextLine(key.address(), bold = true)
                     Badge(key.substringBefore('|'))
                 }
-                Box(Modifier.widthIn(max = 110.dp)) { Chip(release.tag) }
+                if (release != null) Box(Modifier.widthIn(max = 110.dp)) { Chip(release.tag) }
             }
-            Details(release)
-            release.files.forEach { Hint(it.name) }
+            if (release == null) Hint(p.t("当前策略下没有适用版本，可订阅后调整。", "No eligible release. Subscribe to adjust the policy."))
+            else Details(release)
+            release?.files?.forEach { Hint(it.name) }
             Button(if (sources.any { it.key == key }) p.t("刷新订阅", "Refresh subscription") else p.t("订阅并选择安装包", "Subscribe & choose APK"), Modifier.fillMaxWidth(), active = true) {
                 model.subscribe(key, release); apps(key)
             }
@@ -470,7 +471,10 @@ private fun TaskCard(model: StoreModel, task: Transfer, source: Source, privileg
             else if (source.ignored == task.tag) Hint(p.label("ignored"))
             else if (allowed) {
                 if (source.pkg.isEmpty()) Button(p.t("确认包名、变体并信任此证书", "Bind package & variant, trust certificate"), Modifier.fillMaxWidth(), active = true) { model.confirm(task, null) }
-                else if (status != "current" && activity != null) {
+                else if (status == "current" && activity != null) Button(p.t("重新安装", "Reinstall"), Modifier.fillMaxWidth()) {
+                    model.confirm(task, activity, reinstall = true)
+                }
+                else if (activity != null) {
                     Button(p.t("安装", "Install"), Modifier.fillMaxWidth(), active = true) {
                         model.confirm(task, activity, privileged)
                     }
@@ -617,7 +621,7 @@ private fun SubscriptionRow(source: Source, provider: String, home: Boolean, ope
             TextLine(name, 16, bold = true)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 Box(Modifier.widthIn(max = 115.dp)) { Badge(provider) }
-                if (source.key.contains("|1|")) Chip("+β", Tone.Mute)
+                if (release?.preview == true) Chip("+β", Tone.Mute)
                 when {
                     source.error.isNotEmpty() -> TextLine(p.label(source.error), 12, p.danger)
                     home -> Caption(p.t("发布线索", "Release hint") + " · ${release?.tag}")

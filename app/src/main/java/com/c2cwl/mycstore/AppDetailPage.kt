@@ -48,10 +48,11 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
         }
     }
     val history by remember(source.key) { model.dao.history(source.key) }.collectAsStateWithLifecycle(emptyList())
-    val installation by produceState(DetailInstall(source.pkg.isNotEmpty()), source.pkg, epoch, context) {
-        value = DetailInstall(source.pkg.isNotEmpty())
-        value = if (source.pkg.isEmpty()) DetailInstall(false) else withContext(Dispatchers.IO) {
-            runCatching { DetailInstall(false, installed(context, source.pkg)) }
+    val packageName = source.updatePackage()
+    val installation by produceState(DetailInstall(packageName != null), packageName, epoch, context) {
+        value = DetailInstall(packageName != null)
+        value = if (packageName == null) DetailInstall(false) else withContext(Dispatchers.IO) {
+            runCatching { DetailInstall(false, installed(context, packageName)) }
                 .getOrElse { DetailInstall(false, unavailable = true) }
         }
     }
@@ -77,7 +78,7 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
     }
     val installLabel = when {
         installation.loading -> p.t("正在读取…", "Checking…")
-        source.pkg.isEmpty() -> p.t("尚未绑定包名", "Package not bound")
+        packageName == null -> p.t("尚未绑定包名", "Package not bound")
         local != null -> local.name.ifBlank { p.t("已安装", "Installed") }
         installation.unavailable || Build.VERSION.SDK_INT >= 30 -> p.t("无法确认", "Unknown")
         else -> p.t("未安装", "Not installed")
@@ -106,9 +107,7 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
                 Hint(address)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Badge(provider)
-                    if (provider == "GitHub" || provider == "Codeberg") Chip(
-                        if (source.key.contains("|1|")) p.t("含预发布", "Includes previews") else p.t("正式渠道", "Stable channel"),
-                        Tone.Mute)
+                    ProjectPolicyChip(model, source.key)
                 }
             }
         }
@@ -144,6 +143,7 @@ internal fun AppDetailContent(model: StoreModel, source: Source, openSource: (St
             }
             Button(p.t("查看下载", "View downloads"), Modifier.weight(1f), tint = true, icon = 4, click = openDownloads)
         }
+        DetailVersions(model, source, local, trusted, wrongSigner, active, openDownloads)
         Column(Modifier.fillMaxWidth().selectableGroup(), verticalArrangement = Arrangement.spacedBy(9.dp)) {
             Box(Modifier.semantics { heading() }) { TextLine(p.t("安装包", "APK variants"), 17, bold = true) }
             Hint(p.t("选择适合此设备的单 APK", "Choose a standalone APK for this device"))

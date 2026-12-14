@@ -17,14 +17,26 @@ import org.json.JSONObject
 
 class StoreModel(private val app: Application) : AndroidViewModel(app) {
     val dao = app.records()
-    val sources = dao.watchSources()
     val tasks = dao.watchTasks()
     val prefs = app.settings.data
     val message = MutableStateFlow("")
-    val lookup = MutableStateFlow<Pair<String, Release>?>(null)
+    val lookup = MutableStateFlow<Pair<String, Release?>?>(null)
     val loading = MutableStateFlow(false)
     val epoch = MutableStateFlow(0)
-    val pending = MutableStateFlow<List<Source>?>(null)
+    internal val versions = VersionCache()
+    // Quota and progress updates must not cause a package-manager scan on every request.
+    private val policies = prefs.distinctUntilChangedBy { settings ->
+        settings.asMap().filterKeys { it.name.startsWith("prerelease:") }
+    }
+    val sources = combine(dao.watchSources(), policies, epoch) { rows, settings, _ ->
+        rows.map { row ->
+            val release = row.latest() ?: return@map row
+            val local = row.updatePackage()?.let { pkg -> runCatching { installed(app, pkg) }.getOrNull() }
+            if (release.matchesPolicy(settings.policy(row.key)) &&
+                !row.knownDowngrade(release, local)) row else row.copy(release = "")
+        }
+    }.flowOn(Dispatchers.IO).shareIn(viewModelScope, SharingStarted.WhileSubscribed(), replay = 1)
+    internal val pending = MutableStateFlow<List<RestoredSource>?>(null)
     val installing = MutableStateFlow(false)
     val vaultInfo = MutableStateFlow(false to "")
     private val fdBrowser = MutableStateFlow(FdroidUiState())
@@ -62,6 +74,16 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
     fun <T> setting(key: Preferences.Key<T>, value: T) = action {
         val saved = app.settings.edit { it[key] = value }
         if (key == automatic) schedule(app, saved[automatic] == true)
+    }
+
+    internal fun loadVersions(source: Source, retry: Boolean = false) = action {
+        versions.load(app, source, retry)
+    }
+
+    internal fun setPolicy(key: String, policy: PrereleasePolicy) = action {
+        sourceSwitch.withLock {
+            if (dao.source(key) != null) app.settings.edit { it[prereleaseKey(key)] = policy.name }
+        }
     }
 
     fun discover(kind: String, text: String, preview: Boolean) {
@@ -165,9 +187,10 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
                 val preferred = preferredSources(prefs.first())[entry.packageName]
                 val key = fdroidSourceKey(repo.id, entry.packageName)
                 val current = dao.source(key)
+                val policy = prefs.first().policyFor(key, current)
                 val local = installed(app, entry.packageName)
                 val previous = rows.firstOrNull { it.key == preferred }
-                val previousIndexSigner = previous?.latest()?.files?.firstOrNull()?.signers.orEmpty()
+                val previousIndexSigner = previous?.indexFile()?.signers.orEmpty()
                     .sorted().joinToString("\n")
                 val reference = local?.signer ?: previous?.signer?.takeIf(String::isNotEmpty)
                     ?: previousIndexSigner.takeIf(String::isNotEmpty)
@@ -176,20 +199,25 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
                 if (reference.isNotEmpty() && current?.signer?.let { it.isNotEmpty() && it != reference } == true)
                     throw Problem("signer")
                 val (latest, selected) = pickFdroid(entry.versions, ::fdroidCompatible, reference,
-                    current?.boundVariant(), version, download, local?.code)
-                if (download && local != null && selected.code < local.code) throw Problem("downgrade")
-                val release = entry.toRelease(selected)
-                val file = release.files.single()
-                if (download && current?.pkg?.isNotEmpty() == true && variant(file.name, release.tag) != current.variant)
-                    throw Problem("package")
+                    current?.boundVariant(), version, download, local?.code, policy)
                 val queued = LibraryDb.open(app).withTransaction {
                     dao.add(listOf(Source(key)))
-                    dao.save(key, entry.toRelease(latest))
-                    if (download) {
+                    dao.saveSelection(key, latest?.let { entry.toRelease(it) }?.takeIf {
+                        it.matchesPolicy(policy) && !it.olderThan(local, signed = true)
+                    })
+                    val transfer = if (download) {
+                        if (selected == null) throw Problem("repo_variant")
+                        if (local != null && selected.code < local.code) throw Problem("downgrade")
+                        val release = entry.toRelease(selected)
+                        val file = release.files.single()
+                        if (current?.pkg?.isNotEmpty() == true && variant(file.name, release.tag) != current.variant)
+                            throw Problem("package")
                         val task = Transfer(source = key, tag = release.tag, file = file.json().toString())
                         if (!dao.enqueueRepoVersion(task)) throw Problem("busy")
                         task
                     } else null
+                    if (current == null) app.settings.edit { it[prereleaseKey(key)] = policy.name }
+                    transfer
                 }
                 try {
                     rememberSource(app, entry.packageName, key)
@@ -213,7 +241,7 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
             val preferred = preferredSources(prefs.first())[pkg]
             val previousSigner = preferred?.let { dao.source(it) }?.signer.orEmpty()
             val catalogSigner = if (previousSigner.isEmpty() && preferred?.startsWith("$FDROID_REPO_KIND|") == true) {
-                val previous = dao.source(preferred)?.latest()?.files?.firstOrNull()
+                val previous = dao.source(preferred)?.indexFile()
                 if (previous != null && !matchesSigner(previous.signers, current.signer)) throw Problem("signer")
                 ""
             } else previousSigner
@@ -225,19 +253,30 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun subscribe(key: String, release: Release) = action {
-        dao.add(listOf(Source(key)))
-        dao.save(key, release)
+    fun subscribe(key: String, release: Release?) = action {
+        sourceSwitch.withLock {
+            LibraryDb.open(app).withTransaction {
+                val current = dao.source(key)
+                val policy = prefs.first().policyFor(key, current)
+                dao.add(listOf(Source(key)))
+                if (current == null) app.settings.edit { it[prereleaseKey(key)] = policy.name }
+                dao.saveSelection(key, release?.takeIf { it.matchesPolicy(policy) })
+            }
+        }
         message.value = "saved"
     }
 
     fun remove(source: Source) = action {
-        val rows = LibraryDb.open(app).withTransaction {
-            val tasks = dao.tasks().filter { it.source == source.key }
-            tasks.forEach { dao.deleteTask(it.id) }
-            dao.remove(source.key)
-            dao.clearHistory(source.key)
-            tasks
+        val rows = sourceSwitch.withLock {
+            LibraryDb.open(app).withTransaction {
+                val tasks = dao.tasks().filter { it.source == source.key }
+                tasks.forEach { dao.deleteTask(it.id) }
+                dao.remove(source.key)
+                dao.clearHistory(source.key)
+                app.settings.edit { it.remove(prereleaseKey(source.key)) }
+                versions.forget(source.key)
+                tasks
+            }
         }
         rows.forEach { discard(app, it) }
     }
@@ -257,18 +296,31 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
         if (dao.retry(task.id, now())) start(app, task.id, replace = true) else message.value = "busy"
     }
 
-    private suspend fun enqueue(source: Source, release: Release, asset: Asset): Boolean {
-        if (!source.allowedUpdate(preferredSources(prefs.first()))) throw Problem("inactive_source")
+    private suspend fun enqueue(source: Source, release: Release, asset: Asset, listed: Boolean = false): Boolean {
+        val settings = prefs.first()
+        val policy = settings.policy(source.key)
+        if (asset !in release.files || !policy.visible(release.preview)) return false
+        if (!listed && (!release.matchesPolicy(policy) || source.latest() != release)) return false
+        if (!source.allowedUpdate(preferredSources(settings))) throw Problem("inactive_source")
         if (fdroidPackage(source.key) != null && !validSignedAsset(asset)) throw Problem("repo_update_first")
         if (!candidate(source, release)) return false
         if (source.pkg.isNotEmpty() && variant(asset.name, release.tag) != source.variant) return false
         val task = Transfer(source = source.key, tag = release.tag, file = asset.json().toString())
-        if (!dao.enqueue(task)) return false
+        if (listed) {
+            if (!versions.contains(source, release, asset)) return false
+            if (fdroidPackage(source.key) != null) {
+                val entry = signedApp(app, source.key, cached = true)
+                val verified = entry.versionList(source, installed(app, entry.packageName))
+                if (verified.entries.none { it.release == release }) throw Problem("repo_changed")
+            }
+            if (!dao.enqueueListed(task, release)) return false
+        } else if (!dao.enqueue(task)) return false
         start(app, task.id)
         return true
     }
-    fun queue(source: Source, release: Release, asset: Asset) = action {
-        message.value = if (enqueue(source, release, asset)) "queued" else "busy"
+    fun queue(source: Source, release: Release, asset: Asset, listed: Boolean = false) = action {
+        val current = dao.source(source.key) ?: throw Problem("package")
+        message.value = if (enqueue(current, release, asset, listed)) "queued" else "busy"
     }
     fun batch() = action {
         var count = 0
@@ -279,13 +331,15 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
             val file = release.files.singleOrNull { variant(it.name, release.tag) == source.variant } ?: continue
             val local = installed(app, source.pkg)
             if (local != null && local.signer != source.signer) continue
+            if (!release.matchesPolicy(prefs.first().policy(source.key)) ||
+                source.knownDowngrade(release, local)) continue
             if (!needsDownload(source, release.tag, file, local)) continue
             if (enqueue(source, release, file)) count++
         }
         message.value = if (count > 0) "queued" else "none"
     }
 
-    fun confirm(task: Transfer, activity: Activity?, privileged: Boolean = false) {
+    fun confirm(task: Transfer, activity: Activity?, privileged: Boolean = false, reinstall: Boolean = false) {
         if (!installing.compareAndSet(false, true)) return
         action {
             try {
@@ -301,10 +355,13 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
                     message.value = "saved"
                 } else {
                     if (source.pkg.isEmpty()) throw Problem("package")
-                    if (installed(app, info.pkg)?.code == info.code) throw Problem("current")
+                    val current = installed(app, info.pkg)
+                    if (current != null && current.code > info.code) throw Problem("downgrade")
+                    if (current != null && current.signer != info.signer) throw Problem("signer")
+                    if (current?.code == info.code && !reinstall) throw Problem("current")
                     withContext(Dispatchers.Main) {
                         if (activity.isFinishing || activity.isDestroyed) return@withContext
-                        val automaticInstall = privileged && prefs.first()[installer] != "system"
+                        val automaticInstall = privileged && !reinstall && prefs.first()[installer] != "system"
                         if (automaticInstall && shizukuStatus() == ShizukuStatus.Authorized) {
                             try {
                                 privilegedInstall(app, task.apk(app))
@@ -350,12 +407,20 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
         message.value = "saved"
     }
     fun transfer(export: Boolean, uri: Uri? = null) = action {
-        val data = if (export) backup(dao.sources()) else null
+        val data = if (export) backup(dao.sources(), prefs.first()) else null
         val result = if (uri == null) dav(app, data) else document(app, uri, data)
-        if (result == null) message.value = "saved" else pending.value = restore(result)
+        if (result == null) message.value = "saved" else pending.value = restoreSubscriptions(result)
     }
-    fun merge(rows: List<Source>) = action {
-        dao.add(rows)
+    internal fun merge(rows: List<RestoredSource>) = action {
+        sourceSwitch.withLock {
+            LibraryDb.open(app).withTransaction {
+                val additions = rows.filter { dao.source(it.key) == null }
+                dao.add(additions.map { it.source })
+                app.settings.edit { settings ->
+                    for (row in additions) settings[prereleaseKey(row.key)] = row.policy.name
+                }
+            }
+        }
         pending.value = null
         message.value = "saved"
     }
