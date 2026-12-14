@@ -1,6 +1,7 @@
 package com.c2cwl.mycstore
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -13,9 +14,6 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.security.MessageDigest
-
-internal const val MIN_PARALLEL_BYTES = 16L * 1024 * 1024
-private const val PARTS = 3
 
 private class RangeUnavailable : Exception()
 
@@ -42,18 +40,30 @@ internal suspend fun parallelPayload(
     total: Long,
     progress: suspend (Int) -> Unit,
     bytesProgress: (Long, Long) -> Unit = { _, _ -> },
+    count: Int = segmentCount(total),
+    digest: String? = null,
+    report: suspend (Long, Long, List<Float>) -> Unit = { _, _, _ -> },
     open: suspend (first: Long, last: Long, validator: String) -> HttpURLConnection
 ): Boolean {
-    if (total !in MIN_PARALLEL_BYTES..MAX_BYTES) return false
+    if (total !in 2 * MIB..MAX_BYTES || count !in 2..8 || total / count < MIB) return false
+    fun fallback(): Boolean {
+        if (!dir.deleteRecursively()) throw IOException("discard segments")
+        return false
+    }
     val probe = open(0, 0, "")
-    val (tag, resource) = try {
-        val tag = probe.getHeaderField("ETag").orEmpty()
-        if (!strong(tag) || !probe.matches(0, 0, total)) return false
-        tag to probe.resourceKey()
+    val (tag, modified, resource) = try {
+        if (!probe.matches(0, 0, total)) return fallback()
+        val raw = probe.getHeaderField("ETag").orEmpty()
+        val tag = raw.takeIf(::strong).orEmpty()
+        val modified = probe.getHeaderField("Last-Modified").orEmpty()
+        // A weak validator alone cannot establish byte-for-byte identity.
+        if (raw.isNotEmpty() && tag.isEmpty() && modified.isEmpty() && digest == null) return fallback()
+        Triple(tag, modified, probe.resourceKey())
     } finally { probe.disconnect() }
 
+    val ranges = segmentRanges(total, count)
     val manifest = File(dir, "checkpoint")
-    val expected = "$total\n$tag\n$resource\n"
+    val expected = "$total\n$tag\n$modified\n$resource\n" + ranges.joinToString("\n")
     if (!manifest.isFile || manifest.readText() != expected) {
         if (!dir.deleteRecursively()) throw IOException("old segments")
         if (!dir.mkdirs() && !dir.isDirectory) throw IOException("segments")
@@ -64,21 +74,14 @@ internal suspend fun parallelPayload(
         }
         if (!temp.renameTo(manifest)) throw IOException("segment checkpoint")
     }
-    val starts = LongArray(PARTS + 1) { total * it / PARTS }
-    val files = List(PARTS) { File(dir, "$it.part") }
-    val have = LongArray(PARTS) { i ->
-        val length = files[i].length()
-        if (length <= starts[i + 1] - starts[i]) length
-        else {
-            if (!files[i].delete()) throw IOException("invalid segment")
-            0L
-        }
-    }
+    val files = List(count) { File(dir, "$it.part") }
+    // The file sizes are the durable offsets, including writes since the last UI sample.
+    val have = LongArray(count) { files[it].length() }
+    if (ranges.indices.any { have[it] > ranges[it].last - ranges[it].first + 1 }) return fallback()
     val joined = File(dir, "joined.apk")
     if (joined.exists() && !joined.delete()) throw IOException("incomplete segment assembly")
-    val offsets = have.copyOf()
     // Joining uses additional space until the final rename; small storage falls back to streaming.
-    if (dir.usableSpace < total * 2 - have.sum()) return false
+    if (dir.usableSpace < total * 2 - have.sum()) return fallback()
     val gate = Mutex()
     var percent = -1
     var lastUpdate = 0L
@@ -87,7 +90,10 @@ internal suspend fun parallelPayload(
         val received = have.sum()
         val next = (received * 100 / total).toInt().coerceAtMost(99)
         val now = System.nanoTime()
-        if (next != percent || now - lastUpdate >= 1_000_000_000L) {
+        if (percent < 0 || now - lastUpdate >= 400_000_000L) {
+            report(received, total, ranges.mapIndexed { i, range ->
+                have[i].toFloat() / (range.last - range.first + 1)
+            })
             progress(next)
             bytesProgress(received, total)
             percent = next
@@ -98,36 +104,49 @@ internal suspend fun parallelPayload(
     try {
         coroutineScope {
             files.mapIndexed { i, part -> async(Dispatchers.IO) {
-                val last = starts[i + 1] - 1
-                val first = starts[i] + offsets[i]
-                if (first > last) return@async
-                val conn = open(first, last, tag)
-                try {
-                    if (!conn.matches(first, last, total) || conn.getHeaderField("ETag") != tag ||
-                        conn.resourceKey() != resource) throw RangeUnavailable()
-                    FileOutputStream(part, true).use { out ->
-                        conn.inputStream.use { input ->
-                            val buffer = ByteArray(65536)
-                            var remaining = last - first + 1
-                            while (remaining > 0) {
-                                currentCoroutineContext().ensureActive()
-                                val count = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
-                                if (count < 0) throw IOException("incomplete segment")
-                                if (count == 0) continue
-                                out.write(buffer, 0, count)
-                                remaining -= count
-                                update(i, count.toLong())
+                val last = ranges[i].last
+                var attempt = 0
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val first = ranges[i].first + part.length()
+                    if (first > last) return@async
+                    try {
+                        val conn = open(first, last, tag)
+                        try {
+                            if (!conn.matches(first, last, total) || conn.getHeaderField("ETag").orEmpty().takeIf(::strong).orEmpty() != tag ||
+                                conn.getHeaderField("Last-Modified").orEmpty() != modified ||
+                                conn.resourceKey() != resource) throw RangeUnavailable()
+                            FileOutputStream(part, true).use { out ->
+                                conn.inputStream.use { input ->
+                                    val buffer = ByteArray(65536)
+                                    var remaining = last - first + 1
+                                    while (remaining > 0) {
+                                        currentCoroutineContext().ensureActive()
+                                        val count = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                                        if (count < 0) throw RangeUnavailable()
+                                        if (count == 0) continue
+                                        // A complete part on disk must already have passed the EOF check.
+                                        if (remaining == count.toLong() && input.read() != -1) throw RangeUnavailable()
+                                        out.write(buffer, 0, count)
+                                        remaining -= count
+                                        update(i, count.toLong())
+                                    }
+                                }
+                                out.fd.sync()
                             }
-                            if (input.read() != -1) throw RangeUnavailable()
-                        }
-                        out.fd.sync()
+                        } finally { conn.disconnect() }
+                        return@async
+                    } catch (e: IOException) {
+                        if (!retryable(e, attempt) || e is Temporary && e.reason == "limit") throw e
+                        delay(250L shl attempt)
+                        attempt++
                     }
-                } finally { conn.disconnect() }
+                }
             } }.awaitAll()
         }
     } catch (_: RangeUnavailable) {
         // Once a server returns an incompatible range do not mix segments and a full reply.
-        return false
+        return fallback()
     }
 
     target.parentFile?.mkdirs()
@@ -147,6 +166,7 @@ internal suspend fun parallelPayload(
         }
         if (joined.length() != total || !joined.renameTo(target)) throw IOException("segment commit")
         dir.deleteRecursively()
+        report(total, total, List(count) { 1f })
         progress(100)
         bytesProgress(total, total)
     } finally { joined.delete() }

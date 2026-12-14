@@ -4,10 +4,9 @@ import android.content.Context
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
 import java.security.MessageDigest
 
 fun Transfer.asset() = asset(JSONObject(file))
@@ -80,28 +79,37 @@ fun inspect(context: Context, task: Transfer, source: Source): Pair<Identity, St
     return info to sha
 }
 
-val downloadSlots = Semaphore(2)
-
-suspend fun download(
-    context: Context, task: Transfer,
-    begin: (Long) -> Unit, bytes: (Long, Long) -> Unit,
-    progress: suspend (Int) -> Unit
-) = downloadSlots.withPermit {
+internal suspend fun download(
+    context: Context, task: Transfer, count: Int,
+    begin: (Long) -> Unit,
+    report: suspend (Long, Long, List<Float>) -> Unit
+) {
     val asset = task.asset()
     begin(asset.size)
     val github = task.source.startsWith("GitHub|")
     val address = if (github) "https://api.github.com/repos/${task.source.address()}/releases/assets/${asset.id}" else asset.url
     val network = Network(context)
-    val target = task.apk(context)
-    val partial = task.partial(context)
-    val parts = task.parts(context)
-    if (!target.isFile && partial.length() == 0L && asset.size in MIN_PARALLEL_BYTES..MAX_BYTES) {
-        if (parallelPayload(parts, target, asset.size, progress, bytes) { first, last, tag ->
-                network.open(address, github, true, first, tag, last)
-            }) return@withPermit
+    downloadPayload(task.apk(context), task.partial(context), task.parts(context), task.validator(context),
+        asset, count, report) { first, last, tag ->
+        network.open(address, github, true, first, tag, last)
     }
-    parts.deleteRecursively()
-    transferPayload(partial, task.validator(context), target, asset, progress, bytes) { offset, tag ->
-        network.open(address, github, true, offset, tag)
+}
+
+internal suspend fun downloadPayload(
+    target: File, partial: File, parts: File, metadata: File, asset: Asset, count: Int,
+    report: suspend (Long, Long, List<Float>) -> Unit,
+    open: suspend (Long, Long?, String) -> HttpURLConnection
+) {
+    if (asset.size !in 0..MAX_BYTES) throw Problem("size")
+    if (!target.isFile && partial.length() == 0L && count > 1) {
+        if (parallelPayload(parts, target, asset.size, {}, count = count, digest = asset.digest,
+                report = report, open = open)) return
+        report(0, asset.size, listOf(0f))
+    }
+    if (!parts.deleteRecursively()) throw java.io.IOException("discard segments")
+    transferPayload(partial, metadata, target, asset, {}, { received, total ->
+        report(received, total, listOf(if (total > 0) received.toFloat() / total else 0f))
+    }) { offset, tag ->
+        open(offset, null, tag)
     }
 }

@@ -126,9 +126,16 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
         val ctx = applicationContext
         val dao = ctx.records()
         val task = dao.task(id) ?: return Result.success()
+        return withDownloadSlots(ctx, task) { slots -> fetch(task, slots) }
+    }
+
+    private suspend fun fetch(task: Transfer, slots: DownloadSlots): Result {
+        val id = task.id
+        val ctx = applicationContext
+        val dao = ctx.records()
         var percent = task.percent
         suspend fun update(state: String, error: String = "") = dao.progress(id, state, percent, error, now()) > 0
-        if (dao.claim(id, now()) == 0) return Result.success()
+        if (dao.claim(id, now(), slots.count) == 0) return Result.success()
         val started = dao.task(id)?.takeIf { it.state == "running" } ?: return Result.success()
         val progressNotice = try {
             DownloadNotice.create(ctx, started, this.id)
@@ -136,10 +143,14 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
         catch (_: Exception) { null }
         return try {
             if (fdroidPackage(task.source) != null && !validSignedAsset(task.asset())) throw Problem("repo_update_first")
-            download(ctx, task, { total -> progressNotice?.update(0, total, preparing = true) },
-                { received, total -> progressNotice?.update(received, total) }) {
-                percent = it
-                if (!update("running")) throw PausedTransfer()
+            val speed = DownloadSpeed()
+            download(ctx, task, slots.count, { total -> progressNotice?.update(0, total, preparing = true) }) { received, total, fractions ->
+                if (fractions.size == 1) slots.single()
+                percent = if (total > 0) (received * 100 / total).toInt() else 0
+                val rate = speed.sample(System.nanoTime() / 1_000_000, received)
+                if (dao.report(id, received, total, rate, fractions.joinToString(","), fractions.size, percent) == 0)
+                    throw PausedTransfer()
+                progressNotice?.update(received, total)
             }
             currentCoroutineContext().ensureActive()
             progressNotice?.verifying()
@@ -158,6 +169,7 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
             val retry = retryable(e, runAttemptCount)
             if (e is Problem && e.reason != "space") {
                 percent = 0
+                dao.report(id, 0, 0, 0, "", slots.count, 0)
                 task.cleanup(ctx)
             }
             if (!update(if (retry) "retry" else "failed", e.reason())) Result.success()
