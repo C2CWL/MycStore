@@ -1,6 +1,8 @@
 package com.c2cwl.mycstore
 
+import android.graphics.Bitmap
 import android.text.format.Formatter
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.animation.core.Animatable
@@ -8,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.pager.HorizontalPager
@@ -251,15 +254,26 @@ private fun RepositoryDialog(
 ) {
     val p = colors.current
     var editing by remember { mutableStateOf(false) }
+    var showRecommended by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var recommendation by remember { mutableStateOf<RecommendedRepo?>(null) }
+    val addedUrls = remember(state.repos) { AddedRepoUrls(state.repos) }
     var removeId by remember { mutableStateOf("") }
     val removeRepo = state.repos.firstOrNull { it.id == removeId && !it.builtIn }
     if (editing) {
         CatalogDialog({ editing = false }) {
-            item { RepositoryForm(add) { editing = false } }
+            item { RepositoryForm(add, close = { editing = false }) }
         }
         return
     }
     CatalogDialog(close) {
+        if (removeRepo == null) item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Heading(p.t("管理 F-Droid 仓库", "Manage F-Droid repositories"))
+                Segments(listOf(p.t("我的仓库", "My repositories"), p.t("推荐仓库", "Recommended")),
+                    if (showRecommended) 1 else 0) { showRecommended = it == 1 }
+            }
+        }
         when {
             removeRepo != null -> item {
                 Card {
@@ -273,11 +287,29 @@ private fun RepositoryDialog(
                     }
                 }
             }
+            showRecommended -> {
+                val term = query.trim()
+                val matches = recommendedRepos.filter { it.name.contains(term, ignoreCase = true) }
+                item {
+                    Hint(p.t("仓库由各项目或社区维护。添加后，请到「我的仓库」手动同步目录。",
+                        "Projects and communities maintain these repositories. After adding one, sync it in My repositories."))
+                }
+                item {
+                    Field(p.t("按仓库名称搜索", "Search by repository name"), query, search = true) { query = it.take(100) }
+                }
+                if (matches.isEmpty()) item { Hint(p.t("没有匹配的仓库。", "No matching repositories.")) }
+                items(matches.size, key = { matches[it].url }) { index ->
+                    val repo = matches[index]
+                    RecommendedRepoCard(repo, repo.url in addedUrls) { recommendation = repo }
+                }
+            }
             else -> {
                 item {
-                    Heading(p.t("管理 F-Droid 仓库", "Manage F-Droid repositories"))
                     Hint(p.t("官方 F-Droid 和 IzzyOnDroid 已内置签名指纹。需要时手动同步，离线时保留目录。",
                         "Official F-Droid and IzzyOnDroid have built-in signing pins. Sync manually; catalogs remain available offline."))
+                }
+                item {
+                    Button(p.t("添加自定义仓库", "Add custom repository"), tint = true, icon = 7) { editing = true }
                 }
                 items(state.repos.size, key = { state.repos[it].id }) { index ->
                     val repo = state.repos[index]
@@ -297,26 +329,52 @@ private fun RepositoryDialog(
                         }
                     }
                 }
-                item {
-                    Card {
-                        TextLine(p.t("自定义仓库", "Custom repository"), 17, bold = true)
-                        Button(p.t("添加仓库", "Add repository"), tint = true, icon = 7) { editing = true }
-                    }
-                }
             }
         }
         item { Button(p.t("关闭", "Close"), Modifier.fillMaxWidth(), click = close) }
     }
+    recommendation?.let { repo ->
+        val cancel = { recommendation = null }
+        CatalogDialog(cancel) {
+            item { RepositoryForm(add, cancel, repo) }
+        }
+    }
 }
 
 @Composable
-internal fun RepositoryForm(add: (FdroidRepoInput) -> Unit, close: () -> Unit) {
+private fun RecommendedRepoCard(repo: RecommendedRepo, added: Boolean, add: () -> Unit) {
     val p = colors.current
-    var name by remember { mutableStateOf("") }
-    var address by remember { mutableStateOf("") }
-    var fingerprint by remember { mutableStateOf("") }
-    var review by remember { mutableStateOf<FdroidRepoInput?>(null) }
-    var invalid by remember { mutableStateOf(false) }
+    val context = LocalContext.current.applicationContext
+    val bitmap by produceState<Bitmap?>(null, repo.icon) {
+        value = repo.icon?.let { StoreImages.load(context, it) }
+    }
+    Row(Modifier.fillMaxWidth().background(p.surface2, RoundedCornerShape(20.dp)).padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        val loaded = bitmap
+        if (loaded == null) Tile(repo.name, 48)
+        else Image(loaded.asImageBitmap(), contentDescription = null,
+            modifier = Modifier.size(48.dp).clip(RoundedCornerShape(12.dp)).background(p.surface).padding(2.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextLine(repo.name, 16, bold = true)
+            Hint(p.t(repo.descriptionZh, repo.descriptionEn))
+        }
+        if (added) Chip(p.t("已添加", "Added"), Tone.Ok)
+        else Button(p.t("添加", "Add"), tint = true, click = add)
+    }
+}
+
+@Composable
+internal fun RepositoryForm(
+    add: (FdroidRepoInput) -> Unit, close: () -> Unit, recommendation: RecommendedRepo? = null
+) {
+    val p = colors.current
+    var name by remember { mutableStateOf(recommendation?.name.orEmpty()) }
+    var address by remember { mutableStateOf(recommendation?.url.orEmpty()) }
+    var fingerprint by remember { mutableStateOf(recommendation?.fingerprint.orEmpty()) }
+    var review by remember {
+        mutableStateOf(recommendation?.let { reviewFdroidRepo(it.name, it.url, it.fingerprint) })
+    }
+    var invalid by remember { mutableStateOf(recommendation != null && review == null) }
     val pending = review
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (pending != null) {
@@ -331,7 +389,8 @@ internal fun RepositoryForm(add: (FdroidRepoInput) -> Unit, close: () -> Unit) {
                         add(pending)
                         close()
                     }
-                    Button(p.t("返回修改", "Edit")) { review = null }
+                    if (recommendation == null) Button(p.t("返回修改", "Edit")) { review = null }
+                    else Button(p.t("取消", "Cancel"), click = close)
                 }
             }
         } else {
