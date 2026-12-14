@@ -1,6 +1,6 @@
 # MycStore
 
-个人 Android 应用管理器。Android 8.0+ · `com.c2cwl.mycstore` · 0.8.0（versionCode 9），版本由 `app/build.gradle.kts` 管理。Kotlin、Compose Foundation 自绘界面、Room、DataStore、WorkManager；Rust 通过 JNI 处理发布数据和 ABI 排序。无 Material 3 依赖。
+个人 Android 应用管理器。Android 8.0+ · `com.c2cwl.mycstore` · 0.9.0（versionCode 10），版本由 `app/build.gradle.kts` 管理。Kotlin、Compose Foundation 自绘界面、Room、DataStore、WorkManager；Rust 通过 JNI 处理发布数据和 ABI 排序。无 Material 3 依赖。
 
 ## 使用
 
@@ -9,6 +9,12 @@
 3. **首页**：查看最近更新、发布线索和任务概览。能根据 versionCode 确认升级时，显示旧版 → 新版，点「更新」可排队或进入详情核对。点「检查全部」刷新订阅。点「全部更新」按最近一次检查结果逐个排队，只处理已绑定、变体唯一匹配、未忽略的候选，跳过已知无需升级的同一文件。安装仍需逐个确认。
 4. **下载**：查看全部、未完成或已校验的任务。可暂停、继续或重试，异常时显示原因。允许通知后，后台下载通知会显示已下载大小与总大小；点「暂停」保留断点，点通知打开下载页。下载后核对实际包名、版本号、变体和签名证书，首次需手动确认信任；随后可调用系统安装器。安装前重新校验，返回时重新读取当前版本，不把打开安装器或用户拒绝算作成功。安装逐个确认。
 5. **设置**：按外观、检查与安装、凭据、备份分组。新安装默认开启周期检查，间隔可选 1、3、6 或 12 小时（默认 12 小时），受系统与网络限制。桌面长按图标可直达发现或订阅。Android 13+ 需允许通知才能收到提示。
+
+## 推荐仓库
+
+在「发现 → 管理仓库 → 推荐仓库」按名称搜索 37 个可选仓库，包括 microG、NewPipe、Bitwarden、KDE 和 Brave 等项目的发布源。列表参考 Omnify 整理，末尾的 F-Droid Archive 和 Guardian Project Archive 是旧版存档，可能含已知漏洞。F-Droid 和 IzzyOnDroid 已内置，不重复列出。
+
+点「添加」查看仓库地址和 SHA-256 签名指纹，请从维护者的可信渠道独立核对。确认后仓库才会加入「我的仓库」，再点「同步目录」即可浏览。推荐仓库与手动添加的自定义仓库共用 64 个名额。浏览推荐列表时会按需从对应仓库的 HTTPS 目录加载图标，加载失败或没有合适图标时显示字母头像。
 
 ## 图标与截图
 

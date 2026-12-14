@@ -46,7 +46,7 @@ internal fun noCache(conn: HttpURLConnection) {
     conn.setRequestProperty("Pragma", "no-cache")
 }
 
-private const val MAX_CUSTOM_REPOS = 12
+private const val MAX_CUSTOM_REPOS = 64
 private const val MAX_CONFIG_BYTES = 65536L
 private const val MAX_SIGNED_ENTRY_BYTES = 1024L * 1024L
 private const val CACHE_LIMIT = 48L * 1024L * 1024L
