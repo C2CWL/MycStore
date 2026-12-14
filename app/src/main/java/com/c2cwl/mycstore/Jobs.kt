@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.datastore.preferences.core.Preferences
 import androidx.work.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -17,10 +18,11 @@ private val online get() = Constraints.Builder().setRequiredNetworkType(NetworkT
 private fun Context.manager() = WorkManager.getInstance(this)
 private fun workName(key: String) = "check-${key.toByteArray().let { java.util.UUID.nameUUIDFromBytes(it) }}"
 
-fun schedule(context: Context, on: Boolean) {
-    if (!on) { context.manager().cancelUniqueWork("periodic"); return }
-    val request = PeriodicWorkRequestBuilder<Sweep>(12, TimeUnit.HOURS).setConstraints(online).build()
-    context.manager().enqueueUniquePeriodicWork("periodic", ExistingPeriodicWorkPolicy.KEEP, request)
+fun schedule(context: Context, prefs: Preferences, changed: Boolean) {
+    if (!automaticEnabled(prefs)) { context.manager().cancelUniqueWork("periodic"); return }
+    val request = PeriodicWorkRequestBuilder<Sweep>(intervalHours(prefs[checkInterval]).toLong(), TimeUnit.HOURS).setConstraints(online).build()
+    val policy = if (changed) ExistingPeriodicWorkPolicy.UPDATE else ExistingPeriodicWorkPolicy.KEEP
+    context.manager().enqueueUniquePeriodicWork("periodic", policy, request)
 }
 
 internal fun checkLater(context: Context, key: String, trigger: String, force: Boolean,
@@ -103,16 +105,21 @@ suspend fun maintain(context: Context) {
     File(context.cacheDir, "verified").listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
 }
 
-private fun notice(context: Context, id: String, text: String) {
+private suspend fun notice(context: Context, id: String, text: String, source: String = id) {
     if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
     val manager = context.getSystemService(NotificationManager::class.java) ?: return
-    val channel = "releases"
-    manager.createNotificationChannel(NotificationChannel(channel, "MycStore", NotificationManager.IMPORTANCE_DEFAULT))
-    val open = PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+    val channel = if (source == id) "update_alerts" else "download_done"
+    val labels = notificationContext(context)
+    val name = if (channel == "update_alerts") R.string.update_channel else R.string.done_channel
+    manager.createNotificationChannel(NotificationChannel(channel, labels.getString(name), NotificationManager.IMPORTANCE_DEFAULT))
+    val intent = Intent(context, MainActivity::class.java).setAction(SHOW_DETAIL).putExtra("key", source)
+        .setData(android.net.Uri.Builder().scheme("mycstore").authority("detail").appendPath(source).build())
+        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    val open = PendingIntent.getActivity(context, source.hashCode(), intent, PendingIntent.FLAG_IMMUTABLE)
     val notification = Notification.Builder(context, channel).setSmallIcon(android.R.drawable.stat_sys_download_done)
         .setContentTitle("MycStore").setContentText(text).setContentIntent(open).setAutoCancel(true)
         .setVisibility(Notification.VISIBILITY_PRIVATE).build()
-    runCatching { manager.notify(id.hashCode(), notification) }
+    runCatching { manager.notify(id, 0, notification) }
 }
 
 class Sweep(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
@@ -123,7 +130,7 @@ class Sweep(context: Context, params: WorkerParameters) : CoroutineWorker(contex
     }
 }
 
-internal fun updateNotice(context: Context, key: String, release: Release) =
+internal suspend fun updateNotice(context: Context, key: String, release: Release) =
     notice(context, key, "${key.address()} · ${release.tag}")
 
 fun candidate(source: Source, release: Release) = release.tag != source.ignored && release.files.isNotEmpty()
@@ -200,7 +207,7 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
                 history.clear()
                 dao.inspected(task.source, task.tag, info.code, info.pkg)
                 if (source.pkg.isNotEmpty()) dao.verified(task.source, task.file, task.tag, info.code)
-                notice(ctx, id, "✓ ${info.pkg} · ${info.name}")
+                notice(ctx, id, "✓ ${info.pkg} · ${info.name}", task.source)
             }
             Result.success()
         } catch (_: PausedTransfer) { Result.success() }
@@ -208,7 +215,8 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
         catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             val time = now()
-            val state = if (downloadNetworkError(e)) {
+            val limit = (e as? Temporary)?.takeIf { it.reason == "limit" }
+            val state = if (limit == null && downloadNetworkError(e)) {
                 baseline.failedAttempt(task.savedPayload(ctx).sumOf { it.length() }, time).also(history::save)
             } else baseline
             // Carry the old retry budget across fresh requests, including pre-upgrade chains.
@@ -226,11 +234,15 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
             else {
                 // A fresh request has no WorkManager retry backoff. Its initial
                 // delay can be removed on connectivity changes without restarting Fetch.
-                val delay = if (ctx.downloadOffline() == true || generation != networkGeneration.get()) 0L
-                    else networkRetryDelaySeconds(state.stalls)
+                val delay = when {
+                    limit != null -> limitDelaySeconds(state.stalls, limit.waitMillis)
+                    ctx.downloadOffline() == true || generation != networkGeneration.get() -> 0L
+                    else -> networkRetryDelaySeconds(state.stalls)
+                }
+                val nextAttempt = if (limit != null) attempt else (attempt + 1).coerceAtMost(5)
                 try {
                     ctx.manager().enqueueUniqueWork(id, ExistingWorkPolicy.APPEND,
-                        fetchRequest(id, (attempt + 1).coerceAtMost(5), delay)).result.get()
+                        fetchRequest(id, nextAttempt, delay)).result.get()
                     Result.success()
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { Result.retry() }

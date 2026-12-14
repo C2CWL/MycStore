@@ -1,5 +1,6 @@
 package com.c2cwl.mycstore
 
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -42,14 +43,22 @@ import java.util.Date
 fun date(time: Long): String = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(time))
 
 @Composable
-fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = null) {
+fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consumed: () -> Unit = {}) {
     val prefs by model.prefs.collectAsStateWithLifecycle(emptyPreferences())
     val loadedSources: List<Source>? by model.sources.collectAsStateWithLifecycle(initialValue = null)
     val sources = loadedSources.orEmpty()
-    val activeSources = remember(sources, prefs) { preferredRows(sources, preferredSources(prefs)) }
-    val hints = remember(activeSources) { activeSources.filter { source ->
-        source.error.isNotEmpty() || source.latest()?.let { candidate(source, it) } == true
-    } }
+    val preferred = remember(prefs) { preferredSources(prefs) }
+    val activeSources = remember(sources, preferred) { preferredRows(sources, preferred) }
+    val checkedSources = remember(activeSources, preferred) { activeSources.filter { it.allowedUpdate(preferred) } }
+    val context = LocalContext.current
+    val epoch by model.epoch.collectAsStateWithLifecycle()
+    val inspected by model.inspected.collectAsStateWithLifecycle(emptyList())
+    val groups by produceState<Map<HomeGroup, List<Source>>>(emptyMap(), checkedSources, inspected, epoch) {
+        value = withContext(Dispatchers.IO) {
+            homeGroups(checkedSources, inspected) { pkg -> runCatching { installed(context, pkg)?.code }.getOrNull() }
+        }
+    }
+    val hints = HomeGroup.entries.flatMap { groups[it].orEmpty() }
     val tasks by model.tasks.collectAsStateWithLifecycle(emptyList())
     val sourceByKey = remember(sources) { sources.associateBy { it.key } }
     val message by model.message.collectAsStateWithLifecycle()
@@ -88,12 +97,18 @@ fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = n
         pendingDetail = ""
         route = StoreRoute(tab)
     }
-    LaunchedEffect(openDownloadsRequest) {
-        if (openDownloadsRequest != null) {
-            adding = false
+    LaunchedEffect(request, loadedSources != null) {
+        if (request == null) return@LaunchedEffect
+        adding = false
+        if (request.action == SHOW_DOWNLOADS) {
             downloadFilter = 0
             go(4)
+        } else {
+            if (loadedSources == null) return@LaunchedEffect
+            go(0)
+            pendingDetail = detailTarget(request.action, request.getStringExtra("key"), sourceByKey.keys).orEmpty()
         }
+        consumed()
     }
     LaunchedEffect(pendingDetail, sourceByKey) {
         if (pendingDetail.isNotEmpty() && pendingDetail in sourceByKey) {
@@ -115,7 +130,6 @@ fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = n
         model.epoch.value++
         onPauseOrDispose { }
     }
-    val context = LocalContext.current
     LaunchedEffect(message) {
         if (message == "fallback") {
             android.widget.Toast.makeText(context, p.label(message), android.widget.Toast.LENGTH_SHORT).show()
@@ -212,7 +226,8 @@ fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = n
                                     0 -> {
                                         item {
                                             val pending = tasks.count { it.state != "ready" }
-                                            Overview(sources, hints, { go(1) }, { model.check(sources) }, { model.batch() })
+                                            Overview(sources, hints, prefs[fullRound] ?: 0L, groups[HomeGroup.Error].orEmpty().size,
+                                                { go(1) }, { model.check(sources, all = true) }, { model.batch() })
                                             Spacer(Modifier.height(12.dp))
                                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                                                 StoreStat(sources.size, p.t("订阅", "Subscriptions"), 2, Modifier.weight(1f)) { search = ""; go(2) }
@@ -220,15 +235,24 @@ fun Library(model: StoreModel, shortcut: String?, openDownloadsRequest: Any? = n
                                                 StoreStat(tasks.count { it.state == "ready" }, p.t("已校验", "Verified"), 9, Modifier.weight(1f)) { downloadFilter = 2; go(4) }
                                             }
                                         }
-                                        if (hints.isNotEmpty()) item {
-                                            Row(Modifier.fillMaxWidth().padding(top = 10.dp).semantics { heading() },
-                                                horizontalArrangement = Arrangement.SpaceBetween) {
-                                                TextLine(p.t("更新动态", "Updates"), 17, bold = true)
-                                                Hint(p.t("${hints.size} 项", "${hints.size} items"))
+                                        for (group in HomeGroup.entries) {
+                                            val rows = groups[group].orEmpty()
+                                            if (rows.isEmpty()) continue
+                                            item {
+                                                Column(Modifier.padding(top = 10.dp)) {
+                                                    val title = when (group) {
+                                                        HomeGroup.Upgrade -> p.t("可升级", "Upgrades available")
+                                                        HomeGroup.Release -> p.t("新发布", "New releases")
+                                                        HomeGroup.Error -> p.t("检查出错", "Check errors")
+                                                    }
+                                                    Box(Modifier.semantics { heading() }) { TextLine(title, 17, bold = true) }
+                                                    if (group == HomeGroup.Release) Hint(p.t("未安装，或无法和本机版本比较，只作提示。",
+                                                        "Not installed or unable to compare versions. For information only."))
+                                                }
                                             }
-                                        }
-                                        items(hints, key = { it.key }) {
-                                            SubscriptionRow(it, preferredSourceLabel(it.key, catalog.repos), true) { route = route.openDetail(it.key) }
+                                            items(rows, key = { it.key }) {
+                                                SubscriptionRow(it, preferredSourceLabel(it.key, catalog.repos), true) { route = route.openDetail(it.key) }
+                                            }
                                         }
                                     }
                                     1 -> item {
@@ -330,9 +354,22 @@ private fun Discover(model: StoreModel, sources: List<Source>, apps: (String) ->
     val loading by model.loading.collectAsStateWithLifecycle()
     val result by model.lookup.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    var choices by remember { mutableStateOf(emptyList<LinkChoice>()) }
+    if (choices.isNotEmpty()) LinkSheet(choices, { choices = emptyList() }) { choice ->
+        choices = emptyList()
+        if (choice.fingerprint.isNotEmpty()) {
+            model.lookup.value = null
+            model.addFdroidRepo(java.net.URI(choice.input).host.take(96), choice.input, choice.fingerprint)
+        } else {
+            kind = choice.kind
+            if (kind != FDROID_REPO_KIND) input = choice.input
+            model.discover(kind, choice.input, preview)
+        }
+    }
     var manual by rememberSaveable { mutableStateOf(false) }
     fun accept(text: String, detect: Boolean) {
         input = text.take(1024)
+        if (kind == FDROID_REPO_KIND) kind = "GitHub"
         if (detect) kind = providers.firstOrNull { runCatching { sourceKey(it, input, false) }.isSuccess } ?: kind
     }
     val scanner = rememberLauncherForActivityResult(ScanContract()) { scan ->
@@ -346,6 +383,7 @@ private fun Discover(model: StoreModel, sources: List<Source>, apps: (String) ->
             }
             Field(when {
                 quick && !manual -> p.t("项目网址、owner/repo、包名或 JSON 网址", "URL, owner/repo, package or JSON URL")
+                kind == FDROID_REPO_KIND -> "IzzyOnDroid"
                 kind == "JSON" -> "https://example.org/release.json"
                 kind == "F-Droid" -> "org.fdroid.fdroid"
                 else -> "$kind · owner/repo"
@@ -363,19 +401,25 @@ private fun Discover(model: StoreModel, sources: List<Source>, apps: (String) ->
             }
             Hint(p.t("确认后才会向来源发出查询。", "Only a lookup sends a request to the source."))
             if (loading) Hint(p.t("正在查询…", "Looking up…")) else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(p.t("查询", "Look up"), Modifier.weight(1.25f), active = true, icon = 8) { model.discover(kind, input, preview) }
+                Button(p.t("查询", "Look up"), Modifier.weight(1.25f), active = true, icon = 8) {
+                    choices = linkChoices(input)
+                    if (choices.isEmpty()) model.discover(kind, input, preview)
+                }
                 Button(p.t("扫描二维码", "Scan QR"), Modifier.weight(1f), tint = true, icon = 16) {
                     scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setBeepEnabled(false)
                         .setPrompt(p.t("扫描来源地址", "Scan a source URL")))
                 }
             }
         }
-        result?.takeIf { !quick || it.first == runCatching { sourceKey(kind, input, preview) }.getOrNull() }?.let { (key, release) -> Card {
+        val lookupInput = remember(kind, input) {
+            if (kind == FDROID_REPO_KIND) linkChoices(input).firstOrNull { it.kind == kind }?.input.orEmpty() else input
+        }
+        result?.takeIf { !quick || it.first == runCatching { sourceKey(kind, lookupInput, preview) }.getOrNull() }?.let { (key, release) -> Card {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Tile(key.address().substringAfterLast('/'))
                 Column(Modifier.weight(1f)) {
                     TextLine(key.address(), bold = true)
-                    Badge(key.substringBefore('|'))
+                    Badge(if (fdroidRepoId(key) == "izzy") "IzzyOnDroid" else key.substringBefore('|'))
                 }
                 Box(Modifier.widthIn(max = 110.dp)) { Chip(release.tag) }
             }
@@ -452,7 +496,9 @@ private fun TaskCard(model: StoreModel, task: Transfer, source: Source, privileg
                 })
             }
         }
-        if (task.error.isNotEmpty() && !canExpediteDownload(task.state, task.error)) TextLine(p.label(task.error), 14, p.danger)
+        if (task.state == "retry" && task.error == "limit") {
+            Hint(p.t("服务器限流，等待后将自动继续下载。", "Rate limited. The download will resume automatically."))
+        } else if (task.error.isNotEmpty() && !canExpediteDownload(task.state, task.error)) TextLine(p.label(task.error), 14, p.danger)
         if (task.state == "ready") {
             val status by produceState("", epoch, source, task) {
                 value = withContext(Dispatchers.IO) {
@@ -529,6 +575,48 @@ private fun TaskCard(model: StoreModel, task: Transfer, source: Source, privileg
 }
 
 @Composable
+private fun LinkSheet(options: List<LinkChoice>, close: () -> Unit, choose: (LinkChoice) -> Unit) {
+    val p = colors.current
+    var selectedIndex by rememberSaveable { mutableIntStateOf(0) }
+    CatalogDialog(close) {
+        item {
+            Box(Modifier.semantics { heading() }) { TextLine(p.t("这个链接是什么？", "What is this link?"), 22, bold = true) }
+        }
+        item { Hint(p.t("有不止一种理解方式，请选一个", "This link has several interpretations. Choose one.")) }
+        item {
+            Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                options.forEachIndexed { index, option ->
+                    val label = when (option.kind) {
+                        FDROID_REPO_KIND -> p.t("IzzyOnDroid 里的应用", "App in IzzyOnDroid")
+                        "F-Droid" -> p.t("F-Droid 里的应用", "App in F-Droid")
+                        "JSON" -> p.t("JSON 地址", "JSON URL")
+                        "repo" -> p.t("添加为 F-Droid 仓库", "Add as F-Droid repository")
+                        else -> p.t("${option.kind} 项目", "${option.kind} project")
+                    }
+                    val picked = index == selectedIndex
+                    Button((if (picked) "◉  " else "○  ") + label,
+                        Modifier.fillMaxWidth().semantics { selected = picked; role = Role.RadioButton },
+                        tint = picked) { selectedIndex = index }
+                    if (option.fingerprint.isNotEmpty()) SelectionContainer {
+                        Column {
+                            Hint(option.input)
+                            Hint(p.t("请核对签名指纹", "Verify the signing fingerprint"))
+                            Mono(option.fingerprint.chunked(4).joinToString(" "))
+                        }
+                    }
+                }
+            }
+        }
+        item {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(p.t("取消", "Cancel"), click = close)
+                Button(p.t("按所选继续", "Continue with selection"), active = true) { choose(options[selectedIndex]) }
+            }
+        }
+    }
+}
+
+@Composable
 private fun AddSheet(model: StoreModel, sources: List<Source>, close: () -> Unit, open: (String) -> Unit) {
     val p = colors.current
     var mode by rememberSaveable { mutableIntStateOf(0) }
@@ -564,9 +652,9 @@ internal fun Source.displayName(): String {
 }
 
 @Composable
-private fun Overview(sources: List<Source>, hints: List<Source>, discover: () -> Unit, check: () -> Unit, batch: () -> Unit) {
+private fun Overview(sources: List<Source>, hints: List<Source>, last: Long, errors: Int,
+                     discover: () -> Unit, check: () -> Unit, batch: () -> Unit) {
     val p = colors.current
-    val last = sources.maxOfOrNull { it.checked } ?: 0L
     Column(Modifier.fillMaxWidth().panel(28).background(Brush.linearGradient(listOf(p.hero1, p.hero2)))
         .drawBehind {
             drawCircle(Color.White.copy(alpha = .07f), 94.dp.toPx(), androidx.compose.ui.geometry.Offset(size.width * .88f, size.height * .16f))
@@ -580,11 +668,15 @@ private fun Overview(sources: List<Source>, hints: List<Source>, discover: () ->
                 else -> p.t("${hints.size} 个应用有新动态", "Activity in ${hints.size} apps")
             }, 27, Color.White, true)
         }
-        if (sources.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
             if (hints.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy((-6).dp)) {
                 hints.take(3).forEach { Tile(it.displayName(), 38) }
             }
-            TextLine(p.t("上次检查", "Last checked") + " · " + if (last > 0) date(last) else "—", 12, Color.White.copy(alpha = .85f))
+            Column {
+                val stamp = if (last > 0) p.t("${date(last)} 开始", "Started ${date(last)}") else "—"
+                TextLine(p.t("全部检查", "Full check") + " · " + stamp, 12, Color.White.copy(alpha = .85f))
+                if (errors > 0) TextLine(p.t("$errors 个检查出错", "$errors check errors"), 12, Color.White)
+            }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             HeroAction(if (sources.isEmpty()) p.t("发现应用", "Find apps") else p.t("检查全部", "Check all"),

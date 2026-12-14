@@ -137,7 +137,7 @@ internal suspend fun parallelPayload(
                         } finally { conn.disconnect() }
                         return@async
                     } catch (e: IOException) {
-                        if (!downloadNetworkError(e)) throw e
+                        if (!downloadNetworkError(e) || (e is Temporary && e.reason == "limit")) throw e
                         stalls = segmentStalls(stalls, ranges[i].first + part.length() > first)
                         delay(segmentRetryDelay(stalls) ?: throw e)
                     }
