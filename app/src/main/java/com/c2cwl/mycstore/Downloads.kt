@@ -14,7 +14,19 @@ fun Transfer.apk(context: Context) = File(context.filesDir, "verified/$id.apk")
 fun Transfer.partial(context: Context) = File(context.filesDir, "pending/$id.part")
 private fun Transfer.parts(context: Context) = File(context.filesDir, "pending/$id.parts")
 fun Transfer.validator(context: Context) = File(context.filesDir, "pending/$id.etag")
+internal fun Transfer.retryFile(context: Context) = RetryFile(File(context.filesDir, "pending/$id.retry"))
+
+// UI reports are sampled and may miss the last writes before a disconnect.
+internal fun Transfer.savedPayload(context: Context): List<File> {
+    val target = apk(context)
+    if (target.isFile) return listOf(target)
+    val single = partial(context)
+    if (single.length() > 0) return listOf(single)
+    return parts(context).listFiles().orEmpty().filter { it.extension == "part" }
+}
+
 fun Transfer.cleanup(context: Context) {
+    retryFile(context).clear()
     listOf(apk(context), partial(context), validator(context), validatorTemp(validator(context))).forEach { it.delete() }
     parts(context).deleteRecursively()
 }

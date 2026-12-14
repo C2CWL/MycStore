@@ -105,7 +105,7 @@ internal suspend fun parallelPayload(
         coroutineScope {
             files.mapIndexed { i, part -> async(Dispatchers.IO) {
                 val last = ranges[i].last
-                var attempt = 0
+                var stalls = 0
                 while (true) {
                     currentCoroutineContext().ensureActive()
                     val first = ranges[i].first + part.length()
@@ -137,9 +137,9 @@ internal suspend fun parallelPayload(
                         } finally { conn.disconnect() }
                         return@async
                     } catch (e: IOException) {
-                        if (!retryable(e, attempt) || e is Temporary && e.reason == "limit") throw e
-                        delay(250L shl attempt)
-                        attempt++
+                        if (!downloadNetworkError(e)) throw e
+                        stalls = segmentStalls(stalls, ranges[i].first + part.length() > first)
+                        delay(segmentRetryDelay(stalls) ?: throw e)
                     }
                 }
             } }.awaitAll()

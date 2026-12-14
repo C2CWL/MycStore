@@ -22,7 +22,7 @@ class ParallelPayloadTest {
 
     private fun response(first: Long, last: Long, etag: String = "\"V1\"", status: Int = 206,
                          range: String = "bytes $first-$last/$total", limit: Long = last - first + 1,
-                         modified: String? = null, interrupt: Boolean = false) =
+                         modified: String? = null, interrupt: Boolean = false, offline: Boolean = false) =
         object : HttpURLConnection(URI("https://example.org/apk?temporary=1").toURL()) {
             override fun getResponseCode() = status
             override fun getContentLengthLong() = last - first + 1
@@ -37,6 +37,7 @@ class ParallelPayloadTest {
                 override fun read(): Int = if (cursor >= first + limit) -1 else (cursor++ % 251).toInt()
                 override fun read(bytes: ByteArray, off: Int, len: Int): Int {
                     val count = minOf(len.toLong(), first + limit - cursor).toInt()
+                    if (count <= 0 && offline) throw IOException("offline")
                     if (count <= 0 && interrupt) throw IllegalStateException("interrupted")
                     if (count <= 0) return -1
                     repeat(count) { bytes[off + it] = (cursor++ % 251).toByte() }
@@ -196,6 +197,18 @@ class ParallelPayloadTest {
             response(first, last, "", modified = "Mon, 01 Jan 2024 00:00:00 GMT")
         })
         assertEquals(listOf(0L, total / 2), starts.sorted())
+    }
+
+    @Test fun repeatedDisconnectsKeepNewBytesBeyondFiveRetries() = runBlocking {
+        val starts = Collections.synchronizedList(mutableListOf<Long>())
+        val middle = total / 2
+        assertTrue(parallelPayload(dir, target, total, {}) { first, last, _ ->
+            if (first >= middle) starts += first
+            if (first in middle until middle + 600) response(first, last, limit = 100, offline = true)
+            else response(first, last)
+        })
+        assertEquals((0..6).map { middle + it * 100 }, starts)
+        assertEquals(total, target.length())
     }
 
     @Test fun networkErrorRetriesOnlyAffectedSegmentWithoutStrongTag() = runBlocking {

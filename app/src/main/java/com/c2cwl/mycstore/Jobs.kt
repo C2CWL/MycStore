@@ -31,10 +31,14 @@ fun checkLater(context: Context, key: String) {
     context.manager().enqueueUniqueWork(workName(key), ExistingWorkPolicy.KEEP, request)
 }
 
+private fun fetchRequest(id: String, continued: Boolean = false) =
+    OneTimeWorkRequestBuilder<Fetch>().setConstraints(online)
+        .setInputData(workDataOf("id" to id, "continued" to continued))
+        .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
+        .setInitialDelay(if (continued) 300L else 0L, TimeUnit.SECONDS).build()
+
 fun start(context: Context, id: String, replace: Boolean = false) {
-    val request = OneTimeWorkRequestBuilder<Fetch>().setConstraints(online)
-        .setInputData(workDataOf("id" to id))
-        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 2, TimeUnit.MINUTES).build()
+    val request = fetchRequest(id)
     context.manager().enqueueUniqueWork(id, if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP, request)
 }
 
@@ -119,7 +123,19 @@ private class PausedTransfer : Exception()
 class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val id = inputData.getString("id") ?: return@withContext Result.failure()
-        transferLock(id).withLock { fetch(id) }
+        transferLock(id).withLock {
+            try {
+                fetch(id)
+            } catch (e: CancellationException) {
+                // Losing CONNECTED can stop the worker without an IOException.
+                withContext(NonCancellable) {
+                    val dao = applicationContext.records()
+                    val task = dao.task(id)
+                    if (task?.state == "running") dao.progress(id, "retry", task.percent, "", now())
+                }
+                throw e
+            }
+        }
     }
 
     private suspend fun fetch(id: String): Result {
@@ -135,8 +151,12 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
         val dao = ctx.records()
         var percent = task.percent
         suspend fun update(state: String, error: String = "") = dao.progress(id, state, percent, error, now()) > 0
+        val history = task.retryFile(ctx)
+        // Manual resume/retry returns the row to queued. Reset under the transfer lock.
+        if (task.state == "queued") history.clear()
         if (dao.claim(id, now(), slots.count) == 0) return Result.success()
         val started = dao.task(id)?.takeIf { it.state == "running" } ?: return Result.success()
+        val baseline = history.begin(task.savedPayload(ctx), now())
         val progressNotice = try {
             DownloadNotice.create(ctx, started, this.id)
         } catch (e: CancellationException) { throw e }
@@ -158,6 +178,7 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
             if (source.ignored == task.tag) throw Problem("ignored")
             val (info, sha) = inspect(ctx, task, source)
             if (dao.finish(id, info.pkg, info.name, info.code, info.signer, sha, now()) > 0) {
+                history.clear()
                 dao.inspected(task.source, task.tag, info.code, info.pkg)
                 if (source.pkg.isNotEmpty()) dao.verified(task.source, task.file, task.tag, info.code)
                 notice(ctx, id, "✓ ${info.pkg} · ${info.name}")
@@ -166,14 +187,31 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
         } catch (_: PausedTransfer) { Result.success() }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) {
-            val retry = retryable(e, runAttemptCount)
+            currentCoroutineContext().ensureActive()
+            val time = now()
+            val state = if (downloadNetworkError(e)) {
+                baseline.failedAttempt(task.savedPayload(ctx).sumOf { it.length() }, time).also(history::save)
+            } else baseline
+            val attempt = if (inputData.getBoolean("continued", false)) 30 else runAttemptCount
+            val retry = state.shouldRetry(e, attempt, time)
             if (e is Problem && e.reason != "space") {
                 percent = 0
                 dao.report(id, 0, 0, 0, "", slots.count, 0)
                 task.cleanup(ctx)
             }
             if (!update(if (retry) "retry" else "failed", e.reason())) Result.success()
-            else if (retry) Result.retry() else Result.failure()
+            else if (!retry) Result.failure()
+            else if (runAttemptCount < 30) Result.retry()
+            else {
+                // WorkManager has no per-request backoff ceiling. Continue the unique
+                // chain before the next linear delay would exceed five minutes.
+                try {
+                    ctx.manager().enqueueUniqueWork(id, ExistingWorkPolicy.APPEND,
+                        fetchRequest(id, continued = true)).result.get()
+                    Result.success()
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { Result.retry() }
+            }
         } finally {
             progressNotice?.close()
             withContext(NonCancellable) { if (dao.task(id) == null) task.cleanup(ctx) }
