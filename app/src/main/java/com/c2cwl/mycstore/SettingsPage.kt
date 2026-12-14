@@ -11,8 +11,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -29,11 +27,13 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.datastore.preferences.core.Preferences
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 
 @Composable
 fun SettingsPage(model: StoreModel, prefs: Preferences) {
@@ -54,13 +54,13 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
         SettingsGroup(p.t("外观", "Appearance")) {
             val system = p.t("跟随系统", "System")
             SettingChoice(
-                p.t("主题", "Theme"),
+                3, p.t("主题", "Theme"),
                 listOf(system, p.t("浅色", "Light"), p.t("深色", "Dark")),
                 prefs[theme] ?: 0
             ) { model.setting(theme, it) }
             SettingsDivider()
             SettingChoice(
-                p.t("语言", "Language"),
+                14, p.t("语言", "Language"),
                 listOf(system, "简体中文", "English"),
                 prefs[language] ?: 0
             ) { model.setting(language, it) }
@@ -75,25 +75,50 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
             if (Build.VERSION.SDK_INT >= 33) {
                 SettingsDivider()
                 SettingsContent {
-                    TextLine(p.t("下载通知", "Download notifications"), bold = true)
+                    SettingTitle(12, p.t("下载通知", "Download notifications"))
                     Hint(p.t("在通知栏查看下载进度，也可以回到下载页查看。", "See progress in notifications or return to Downloads."))
-                    Button(p.t("允许通知", "Allow notifications")) {
+                    Button(p.t("允许通知", "Allow notifications"), tint = true) {
                         permission.launch(Manifest.permission.POST_NOTIFICATIONS)
                     }
                 }
             }
             SettingsDivider()
-            SettingsToggle(
-                p.t("显示 Shizuku 安装按钮", "Show Shizuku installer"),
-                p.t("只有你确认后才直接安装，不会后台安装。", "Installs directly only after you confirm. No unattended installs."),
-                prefs[shizuku] == true
-            ) { model.setting(shizuku, it) }
+            val owner = LocalLifecycleOwner.current
+            val status by produceState(ShizukuStatus.Offline, owner) {
+                owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                    while (true) {
+                        value = shizukuStatus()
+                        kotlinx.coroutines.delay(2000)
+                    }
+                }
+            }
+            SettingChoice(13, p.t("安装方式", "Installer"),
+                listOf(p.t("自动 · 优先 Shizuku", "Auto · prefer Shizuku"), p.t("系统安装器", "System only")),
+                if (prefs[installer] == "system") 1 else 0
+            ) { model.setting(installer, if (it == 0) "auto" else "system") }
+            SettingsContent {
+                Chip("Shizuku · " + when (status) {
+                    ShizukuStatus.Authorized -> p.t("运行并已授权", "Running and authorized")
+                    ShizukuStatus.Unauthorized -> p.t("运行但未授权", "Running without permission")
+                    ShizukuStatus.Offline -> p.t("未运行", "Offline")
+                }, if (status == ShizukuStatus.Authorized) Tone.Ok else Tone.Mute)
+                Hint(p.t("只有你点按确认后才安装，不会后台安装。", "Installation requires your tap. No unattended installs."))
+                if (status == ShizukuStatus.Unauthorized) Button(p.t("授权 Shizuku", "Authorize Shizuku"), tint = true) {
+                    runCatching { rikka.shizuku.Shizuku.requestPermission(410) }
+                        .onFailure { model.message.value = "service" }
+                }
+            }
         }
 
-        GitHubSettings(model, prefs, vault.first)
+        SettingsGroup(p.t("来源凭据", "Source credentials")) {
+            GitHubSettings(model, prefs, vault.first)
+            SettingsDivider()
+            WebDavSettings(model, vault.second)
+        }
         SettingsGroup(p.t("备份与恢复", "Backup & restore")) {
             SettingsContent {
-                TextLine(p.t("本地文件", "Local file"), bold = true)
+                SettingTitle(4, p.t("本地文件", "Local file"))
+                TextLine(p.t("导出的文件未加密", "Exported files are unencrypted"), 13, p.danger, true)
                 Hint(p.t(
                     "明文 JSON 包含私有仓库名称、来源地址和忽略项，不含凭据和信任记录。恢复只新增来源。",
                     "Plain JSON includes private repository names, source addresses and ignored tags, but no credentials or trust records. Restore only adds sources."
@@ -103,8 +128,6 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
                     Button(p.t("导入文件", "Import file")) { open.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }
                 }
             }
-            SettingsDivider()
-            WebDavSettings(model, vault.second)
             pending?.let { rows ->
                 SettingsDivider()
                 SettingsContent {
@@ -128,8 +151,13 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
 
         SettingsGroup(p.t("关于", "About")) {
             SettingsContent {
-                TextLine("MycStore", bold = true)
-                Hint("${BuildConfig.VERSION_NAME} · AGPL-3.0-only")
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Tile("MycStore", 40, logo = true)
+                    Column {
+                        TextLine("MycStore", bold = true)
+                        Hint("${BuildConfig.VERSION_NAME} · AGPL-3.0-only")
+                    }
+                }
             }
         }
     }
@@ -139,35 +167,47 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
 private fun GitHubSettings(model: StoreModel, prefs: Preferences, configured: Boolean) {
     val p = colors.current
     var editing by remember { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
     var token by remember { mutableStateOf("") }
     var clearing by remember(configured) { mutableStateOf(false) }
-    SettingsGroup(p.t("来源凭据", "Source credentials")) {
-        SettingsContent {
-            TextLine("GitHub", bold = true)
-            Hint(if (configured) p.t("已保存令牌", "Token saved") else p.t("未配置令牌", "No token configured"))
-            Hint(p.t("剩余额度", "Remaining requests") + " · ${prefs[quota] ?: "—"}" +
-                (prefs[resetAt]?.takeIf { it > 0 }?.let { " · ${p.t("重置", "Resets")} ${date(it)}" } ?: ""))
-            if (editing) {
-                Field(p.t("只读令牌 · 仅发给 api.github.com", "Read-only token · api.github.com only"), token, true) { token = it }
-                SettingsActions {
-                    if (token.isNotBlank()) Button(p.t("加密保存", "Encrypt & save"), active = true) {
-                        model.token(token.trim())
-                        token = ""
-                    }
-                    Button(p.t("收起", "Close")) { token = ""; editing = false }
+    SettingsContent {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            SettingTitle(15, "GitHub")
+            Chip(if (configured) p.t("已加密保存", "Encrypted") else p.t("未配置", "Not configured"),
+                if (configured) Tone.Ok else Tone.Mute)
+        }
+        Hint(p.t("令牌可以不勾选任何权限，只用来提高 GitHub 的请求限额（未登录每小时 60 次）。只有订阅私有仓库时才需要仅限目标仓库的 Contents 只读权限。令牌只发给 api.github.com，用 Android Keystore 加密保存。",
+            "A token needs no permissions to raise the GitHub request limit (60 per hour when signed out). For private repositories, grant read-only Contents access only to the target repositories. Tokens are sent only to api.github.com and encrypted with Android Keystore."))
+        Hint(p.t("剩余额度", "Remaining requests") + " · ${prefs[quota] ?: "—"}" +
+            (prefs[resetAt]?.takeIf { it > 0 }?.let { " · ${p.t("重置", "Resets")} ${date(it)}" } ?: ""))
+        if (editing) {
+            Button(p.t("去 GitHub 生成令牌", "Generate a token on GitHub"), tint = true) {
+                val url = android.net.Uri.parse("https://github.com/settings/personal-access-tokens/new")
+                try {
+                    context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, url))
+                } catch (_: android.content.ActivityNotFoundException) {
+                    model.message.value = p.t("未找到浏览器", "No browser available")
                 }
-            } else {
-                SettingsActions {
-                    Button(if (configured) p.t("更换令牌", "Replace token") else p.t("添加令牌", "Add token")) {
-                        clearing = false
-                        editing = true
-                    }
-                    if (configured) Button(if (clearing) p.t("确认清除", "Confirm clear") else p.t("清除令牌", "Clear token"), danger = clearing) {
-                        if (clearing) model.token("")
-                        clearing = !clearing
-                    }
-                    if (clearing) Button(p.t("保留令牌", "Keep token")) { clearing = false }
+            }
+            Field(p.t("只读令牌 · 仅发给 api.github.com", "Read-only token · api.github.com only"), token, true) { token = it }
+            SettingsActions {
+                if (token.isNotBlank()) Button(p.t("加密保存", "Encrypt & save"), active = true) {
+                    model.token(token.trim())
+                    token = ""
                 }
+                Button(p.t("收起", "Close")) { token = ""; editing = false }
+            }
+        } else {
+            SettingsActions {
+                Button(if (configured) p.t("更换令牌", "Replace token") else p.t("添加令牌", "Add token")) {
+                    clearing = false
+                    editing = true
+                }
+                if (configured) Button(if (clearing) p.t("确认清除", "Confirm clear") else p.t("清除令牌", "Clear token"), danger = clearing) {
+                    if (clearing) model.token("")
+                    clearing = !clearing
+                }
+                if (clearing) Button(p.t("保留令牌", "Keep token")) { clearing = false }
             }
         }
     }
@@ -184,7 +224,7 @@ private fun WebDavSettings(model: StoreModel, endpoint: String) {
     var confirmClear by remember(endpoint) { mutableStateOf(false) }
     val configured = endpoint.isNotEmpty()
     SettingsContent {
-        TextLine("WebDAV", bold = true)
+        SettingTitle(1, "WebDAV")
         Hint(if (configured) p.t("已保存地址", "Saved address") else p.t("未配置远程备份", "Remote backup not configured"))
         if (configured) SelectionContainer { Hint(endpoint) }
         if (editing) {
@@ -240,8 +280,8 @@ private fun SettingsGroup(title: String, content: @Composable ColumnScope.() -> 
     val p = colors.current
     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
         BasicText(title, Modifier.padding(start = 4.dp).semantics { heading() },
-            style = TextStyle(color = p.muted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold))
-        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(23.dp)).background(p.surface), content = content)
+            style = TextStyle(color = p.tintInk, fontSize = 13.sp, fontWeight = FontWeight.SemiBold))
+        Column(Modifier.fillMaxWidth().panel(23), content = content)
     }
 }
 
@@ -263,32 +303,23 @@ private fun SettingsActions(content: @Composable FlowRowScope.() -> Unit) {
 }
 
 @Composable
-private fun SettingChoice(title: String, choices: List<String>, value: Int, onChange: (Int) -> Unit) {
-    val p = colors.current
-    val selected = value.takeIf { it in choices.indices } ?: 0
-    SettingsContent {
-        TextLine(title, bold = true)
-        Row(Modifier.fillMaxWidth().background(p.paper, RoundedCornerShape(16.dp))
-            .padding(3.dp).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-            choices.forEachIndexed { index, label ->
-                val checked = index == selected
-                val fill by animateColorAsState(if (checked) p.accent.copy(alpha = .14f) else Color.Transparent,
-                    tween(160), label = "setting selection")
-                Box(Modifier.weight(1f).clip(RoundedCornerShape(13.dp)).background(fill)
-                    .selectable(checked, role = Role.RadioButton) { if (!checked) onChange(index) }
-                    .heightIn(min = 48.dp).padding(vertical = 6.dp, horizontal = 3.dp),
-                    contentAlignment = Alignment.Center) {
-                    BasicText(label, style = TextStyle(color = if (checked) p.accent else p.muted,
-                        textAlign = TextAlign.Center, fontSize = 13.sp,
-                        fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal))
-                }
-            }
-        }
+private fun SettingTitle(icon: Int, title: String) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
+        IconBlock(icon)
+        TextLine(title, 15, bold = true)
     }
 }
 
 @Composable
-private fun SettingsToggle(title: String, description: String, enabled: Boolean, change: (Boolean) -> Unit) {
+private fun SettingChoice(icon: Int, title: String, choices: List<String>, value: Int, onChange: (Int) -> Unit) {
+    SettingsContent {
+        SettingTitle(icon, title)
+        Segments(choices, value.takeIf { it in choices.indices } ?: 0, onChange)
+    }
+}
+
+@Composable
+internal fun SettingsToggle(title: String, description: String, enabled: Boolean, change: (Boolean) -> Unit) {
     val p = colors.current
     val position by animateFloatAsState(if (enabled) 1f else 0f, tween(170), label = "setting knob")
     val fill by animateColorAsState(if (enabled) p.accent else p.track, tween(170), label = "setting switch")
@@ -298,6 +329,7 @@ private fun SettingsToggle(title: String, description: String, enabled: Boolean,
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        IconBlock(11)
         Column(Modifier.weight(1f)) {
             TextLine(title, bold = true)
             Hint(description)
@@ -307,7 +339,7 @@ private fun SettingsToggle(title: String, description: String, enabled: Boolean,
             val margin = 4.dp.toPx()
             val start = margin + radius
             val center = Offset(start + (size.width - 2 * start) * position.coerceIn(0f, 1f), size.height / 2)
-            drawCircle(if (enabled) p.surface else p.ink, radius = radius, center = center)
+            drawCircle(Color.White, radius = radius, center = center)
         }
     }
 }

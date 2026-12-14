@@ -1,6 +1,16 @@
 package com.c2cwl.mycstore
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -20,15 +30,28 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-class Palette(dark: Boolean, val zh: Boolean) {
-    val paper = if (dark) Color(0xFF101114) else Color(0xFFF3F4F8)
-    val surface = if (dark) Color(0xFF1D1F24) else Color.White
-    val ink = if (dark) Color.White else Color(0xFF17191F)
-    val accent = if (dark) Color(0xFF98BCFF) else Color(0xFF134DAF)
-    val muted = ink.copy(alpha = .73f)
-    val track = if (dark) Color(0xFF363942) else Color(0xFFE6E9F0)
-    val hairline = if (dark) Color(0xFF343740) else Color(0xFFE2E5EC)
-    val danger = if (dark) Color(0xFFFFAAA9) else Color(0xFFAA2330)
+class Palette(val dark: Boolean, val zh: Boolean) {
+    val paper = if (dark) Color(0xFF0D1112) else Color(0xFFF4F3EE)
+    val surface = if (dark) Color(0xFF171C1E) else Color(0xFFFFFFFF)
+    val surface2 = if (dark) Color(0xFF1F2527) else Color(0xFFF0EFE9)
+    val ink = if (dark) Color(0xFFEDF1F0) else Color(0xFF15181C)
+    val muted = if (dark) Color(0xFFA3ADAD) else Color(0xFF5C6470)
+    val faint = if (dark) Color(0xFF76807F) else Color(0xFF8A919B)
+    val hairline = if (dark) Color(0xFF262D2F) else Color(0xFFE6E4DC)
+    val accent = if (dark) Color(0xFF5FD6C0) else Color(0xFF0B7A6E)
+    val accent2 = if (dark) Color(0xFF38B8A3) else Color(0xFF14A38F)
+    val tint = if (dark) Color(0xFF16332F) else Color(0xFFDDF1EC)
+    val tintInk = if (dark) Color(0xFF8FE8D6) else Color(0xFF075C53)
+    val warn = if (dark) Color(0xFFF0B656) else Color(0xFFB7791F)
+    val warnBg = if (dark) Color(0xFF352A12) else Color(0xFFFBEFD5)
+    val danger = if (dark) Color(0xFFFF8F86) else Color(0xFFC0392F)
+    val dangerBg = if (dark) Color(0xFF3A1E1C) else Color(0xFFFBE4E1)
+    val ok = if (dark) Color(0xFF6FDBA3) else Color(0xFF1E8E5A)
+    val okBg = if (dark) Color(0xFF143324) else Color(0xFFDDF3E7)
+    val hero1 = if (dark) Color(0xFF0F3A3A) else Color(0xFF0C2B2D)
+    val hero2 = if (dark) Color(0xFF1B7A6C) else Color(0xFF0F5A52)
+    val btnInk = if (dark) Color(0xFF06312B) else Color(0xFFFFFFFF)
+    val track = hairline
     fun t(cn: String, en: String) = if (zh) cn else en
     fun label(key: String) = when (key) {
         "saved" -> t("已保存", "Saved")
@@ -46,6 +69,7 @@ class Palette(dark: Boolean, val zh: Boolean) {
         "unknown" -> t("安装状态未知（包可见性受限）", "Unknown · visibility restricted")
         "current" -> t("已安装相同版本号", "Same version code installed")
         "permission" -> t("请授权后再点安装", "Grant permission and tap install again")
+        "fallback" -> t("Shizuku 未就绪，已改用系统安装器", "Shizuku unavailable · using system installer")
         "service" -> t("Shizuku 未就绪", "Shizuku unavailable")
         "install" -> t("安装失败", "Installation failed")
         "ignored" -> t("已忽略", "Ignored")
@@ -76,30 +100,148 @@ class Palette(dark: Boolean, val zh: Boolean) {
 }
 val colors = staticCompositionLocalOf<Palette> { error("No palette") }
 @Composable fun TextLine(text: String, size: Int = 16, color: Color = colors.current.ink, bold: Boolean = false) {
-    BasicText(text, style = TextStyle(color = color, fontSize = size.sp, lineHeight = (size + 7).sp,
-        fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal))
+    BasicText(text, style = TextStyle(color = color, fontSize = size.sp, lineHeight = (size + 5).sp,
+        fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal))
 }
-@Composable fun Hint(text: String) = TextLine(text, 14, colors.current.muted)
+@Composable fun Hint(text: String) = TextLine(text, 13, colors.current.muted)
+
+@Composable
+internal fun Modifier.panel(radius: Int = 22, fill: Color = colors.current.surface): Modifier {
+    val shape = RoundedCornerShape(radius.dp)
+    return shadow(4.dp, shape).background(fill, shape)
+}
+
+@Composable
+internal fun Modifier.press(click: () -> Unit, label: String? = null): Modifier {
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) .975f else 1f, label = "press")
+    return graphicsLayer { scaleX = scale; scaleY = scale }
+        .clickable(source, LocalIndication.current, role = Role.Button, onClickLabel = label, onClick = click)
+}
+
 @Composable fun Card(content: @Composable ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(colors.current.surface)
-        .padding(17.dp), verticalArrangement = Arrangement.spacedBy(9.dp), content = content)
+    Column(Modifier.fillMaxWidth().panel().padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp), content = content)
 }
+
 @Composable fun Button(label: String, modifier: Modifier = Modifier, danger: Boolean = false,
-                       active: Boolean = false, click: () -> Unit) {
+                       active: Boolean = false, tint: Boolean = false, icon: Int? = null, click: () -> Unit) {
     val p = colors.current
-    val color = if (danger) p.danger else p.accent
-    Box(modifier.clip(RoundedCornerShape(17.dp)).background(color.copy(alpha = if (active) .21f else .08f))
-        .semantics { selected = active }.clickable(role = Role.Button, onClick = click)
-        .heightIn(min = 48.dp).padding(horizontal = 10.dp, vertical = 9.dp), contentAlignment = Alignment.Center) {
-        BasicText(label, style = TextStyle(fontSize = 15.sp, color = color, fontWeight = FontWeight.Medium, textAlign = TextAlign.Center))
+    val color = when { danger -> p.danger; active -> p.btnInk; tint -> p.tintInk; else -> p.ink }
+    val fill = when {
+        danger -> SolidColor(p.dangerBg)
+        active -> Brush.linearGradient(listOf(p.accent, p.accent2))
+        tint -> SolidColor(p.tint)
+        else -> SolidColor(p.surface2)
+    }
+    Row(modifier.press(click).clip(RoundedCornerShape(15.dp)).background(fill)
+        .heightIn(min = 48.dp).widthIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (icon != null) StoreIcon(icon, color, Modifier.size(18.dp))
+        BasicText(label, style = TextStyle(fontSize = 14.sp, color = color, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center))
     }
 }
-@Composable fun Field(label: String, value: String, secret: Boolean = false, change: (String) -> Unit) {
+
+@Composable fun Field(label: String, value: String, secret: Boolean = false, search: Boolean = false, change: (String) -> Unit) {
     val p = colors.current
-    Hint(label)
-    BasicTextField(value, change, Modifier.fillMaxWidth().clip(RoundedCornerShape(15.dp)).background(p.paper)
-        .semantics { contentDescription = label }.heightIn(min = 48.dp).padding(13.dp),
-        singleLine = true, textStyle = TextStyle(color = p.ink, fontSize = 16.sp), cursorBrush = SolidColor(p.accent),
+    val shape = RoundedCornerShape(17.dp)
+    if (!search && value.isNotEmpty()) Hint(label)
+    BasicTextField(value, change, Modifier.fillMaxWidth().clip(shape).background(p.surface).border(1.dp, p.hairline, shape)
+        .semantics { contentDescription = label }.heightIn(min = 50.dp).padding(13.dp),
+        singleLine = true, textStyle = TextStyle(color = p.ink, fontSize = 15.sp), cursorBrush = SolidColor(p.accent),
         keyboardOptions = KeyboardOptions(keyboardType = if (secret) KeyboardType.Password else KeyboardType.Text),
-        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None)
+        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
+        decorationBox = { inner ->
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (search) StoreIcon(8, p.faint, Modifier.size(19.dp))
+                Box(Modifier.weight(1f)) {
+                    if (value.isEmpty()) TextLine(label, 14, p.muted)
+                    inner()
+                }
+            }
+        })
+}
+
+@Composable
+internal fun Segments(labels: List<String>, selected: Int, choose: (Int) -> Unit) {
+    val p = colors.current
+    Row(Modifier.fillMaxWidth().background(p.surface2, RoundedCornerShape(16.dp)).padding(4.dp).selectableGroup()) {
+        labels.forEachIndexed { index, label ->
+            val on = index == selected
+            val shape = RoundedCornerShape(12.dp)
+            Box(Modifier.weight(1f).then(if (on) Modifier.shadow(3.dp, shape).background(p.surface) else Modifier.clip(shape))
+                .selectable(on, role = Role.RadioButton) { choose(index) }.heightIn(min = 48.dp).padding(4.dp),
+                contentAlignment = Alignment.Center) {
+                BasicText(label, style = TextStyle(color = if (on) p.ink else p.muted,
+                    fontSize = 13.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center))
+            }
+        }
+    }
+}
+
+internal enum class Tone { Ok, Warn, Bad, Accent, Mute }
+
+@Composable
+internal fun Chip(label: String, tone: Tone = Tone.Accent, dot: Color? = null) {
+    val p = colors.current
+    val (bg, ink) = when (tone) {
+        Tone.Ok -> p.okBg to p.ok
+        Tone.Warn -> p.warnBg to p.warn
+        Tone.Bad -> p.dangerBg to p.danger
+        Tone.Accent -> p.tint to p.tintInk
+        Tone.Mute -> p.surface2 to p.muted
+    }
+    Row(Modifier.background(bg, RoundedCornerShape(9.dp)).padding(horizontal = 7.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (dot != null) Box(Modifier.size(6.dp).background(dot, RoundedCornerShape(3.dp)))
+        TextLine(label, 12, ink, true)
+    }
+}
+
+@Composable
+internal fun Badge(name: String) {
+    Chip(name, Tone.Mute, when (name) {
+        "GitHub" -> Color(0xFF6E7781)
+        "F-Droid" -> Color(0xFF1976D2)
+        "IzzyOnDroid" -> Color(0xFF2E8B57)
+        "GitLab" -> Color(0xFFE24329)
+        "Codeberg" -> Color(0xFF2185D0)
+        "JSON" -> Color(0xFF7956CD)
+        else -> colors.current.accent
+    })
+}
+
+private val gradients = listOf(
+    listOf(Color(0xFFFF8A5B), Color(0xFFE8504F)), listOf(Color(0xFF5B8CFF), Color(0xFF3A56D4)),
+    listOf(Color(0xFF2FC4A5), Color(0xFF0E8A78)), listOf(Color(0xFFB06CFF), Color(0xFF6C3DD6)),
+    listOf(Color(0xFFFFC247), Color(0xFFF08A1C)), listOf(Color(0xFF4CC9F0), Color(0xFF2478C8)),
+    listOf(Color(0xFFF472B6), Color(0xFFC2307F))
+)
+internal fun tileColors(name: String) = gradients[Math.floorMod(name.hashCode(), gradients.size)]
+
+@Composable
+internal fun Tile(name: String, side: Int = 46, logo: Boolean = false) {
+    val p = colors.current
+    val colors = if (logo) listOf(p.accent2, p.accent) else tileColors(name)
+    val letters = name.filter { it.isLetterOrDigit() }
+    val initials = letters.filter(Char::isUpperCase).takeIf { it.length >= 2 } ?: letters
+    Box(Modifier.size(side.dp).shadow(3.dp, RoundedCornerShape((side * .3f).dp))
+        .background(Brush.linearGradient(colors)).clearAndSetSemantics { }, contentAlignment = Alignment.Center) {
+        if (logo) StoreIcon(6, p.btnInk, Modifier.size(24.dp))
+        else TextLine(initials.take(2).uppercase().ifEmpty { "AP" }, side * 2 / 5, Color.White, true)
+    }
+}
+
+@Composable
+internal fun Mono(text: String) {
+    val p = colors.current
+    BasicText(text, Modifier.fillMaxWidth().background(p.surface2, RoundedCornerShape(12.dp)).padding(10.dp),
+        style = TextStyle(color = p.muted, fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 17.sp))
+}
+
+@Composable
+internal fun Caption(text: String, color: Color = colors.current.muted) {
+    BasicText(text, maxLines = 1, overflow = TextOverflow.Ellipsis, style = TextStyle(color = color, fontSize = 12.sp))
 }
