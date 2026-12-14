@@ -62,7 +62,7 @@ class ScanPolicyTest {
         val rows = selected.selectedApps(apps).map { matchScan(it, index) }
         assertEquals(listOf(app, missing), rows.map { it.local })
         assertEquals(listOf(ScanGroup.Signed, ScanGroup.Missing), rows.map { it.group })
-        assertEquals(listOf(missing), nextGithubBatch(rows, emptySet()).map { it.local })
+        assertEquals(listOf(missing), ScanSources(emptyList(), true).nextGithubBatch(rows, emptySet()).map { it.local })
     }
 
     @Test fun cannotFindSourcesInitiallyOrAfterClearingSelection() {
@@ -190,9 +190,9 @@ class ScanPolicyTest {
         val missing = List(24) { match(app.copy(pkg = "org.reader.app$it")) }
         val rows = listOf(match(app, signed), match(app.copy(signer = b), signed),
             ScanRow(app, ScanGroup.Github, github = "owner/reader")) + missing
-        val first = nextGithubBatch(rows, emptySet())
+        val first = ScanSources(emptyList(), true).nextGithubBatch(rows, emptySet())
         assertEquals(missing.take(20), first)
-        assertEquals(missing.drop(20), nextGithubBatch(rows, first.map { it.local.pkg }.toSet()))
+        assertEquals(missing.drop(20), ScanSources(emptyList(), true).nextGithubBatch(rows, first.map { it.local.pkg }.toSet()))
     }
 
     @Test fun throttleReservesFiveAndRespectsBothServerDeadlines() {
