@@ -11,8 +11,8 @@ android {
         applicationId = "com.c2cwl.mycstore"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.3"
+        versionCode = 5
+        versionName = "0.4"
     }
     buildFeatures { compose = true; aidl = true; buildConfig = true }
 }

@@ -34,6 +34,13 @@ internal data class FdroidVersion(
 )
 internal data class FdroidSnapshot(val timestamp: Long, val apps: List<FdroidApp>)
 
+internal data class IndexReport(val snapshot: FdroidSnapshot, val cached: Boolean = false, val sameEntry: Boolean = false)
+
+internal fun noCache(conn: HttpURLConnection) {
+    conn.setRequestProperty("Cache-Control", "no-cache")
+    conn.setRequestProperty("Pragma", "no-cache")
+}
+
 private const val MAX_CUSTOM_REPOS = 12
 private const val MAX_CONFIG_BYTES = 65536L
 private const val MAX_SIGNED_ENTRY_BYTES = 1024L * 1024L
@@ -100,7 +107,9 @@ internal object FdroidCatalog {
         }
     }
 
-    suspend fun refresh(context: Context, repo: FdroidRepo): FdroidSnapshot = withContext(Dispatchers.IO) {
+    suspend fun refresh(context: Context, repo: FdroidRepo): FdroidSnapshot = refreshReported(context, repo).snapshot
+
+    suspend fun refreshReported(context: Context, repo: FdroidRepo): IndexReport = withContext(Dispatchers.IO) {
         mutex(repo).withLock {
             requireKnown(context, repo)
             val cached = readIndex(context, repo)
@@ -116,7 +125,7 @@ internal object FdroidCatalog {
 
     private suspend fun refreshIndex(
         context: Context, repo: FdroidRepo, cached: FdroidCachedIndex?, floor: Pair<Long, String>?, directory: File
-    ): FdroidSnapshot {
+    ): IndexReport {
         val entryFile = File.createTempFile("entry-", ".jar", directory)
         val entry = try {
             fetch(repo, "entry.jar", entryFile, null, MAX_SIGNED_ENTRY_BYTES)
@@ -125,7 +134,7 @@ internal object FdroidCatalog {
         if (entry.timestamp > System.currentTimeMillis() + FUTURE_SKEW) throw Problem("invalid")
         guardFdroidGeneration(entry, cached?.let { it.timestamp to it.indexHash })
         guardFdroidGeneration(entry, floor)
-        if (cached != null && cached.timestamp == entry.timestamp) return cached.snapshot(repo)
+        if (cached != null && cached.timestamp == entry.timestamp) return IndexReport(cached.snapshot(repo), sameEntry = true)
 
         val diff = cached?.let { entry.diffs[it.timestamp] }?.takeIf { it.size < entry.index.size }
         val projection = if (cached != null && diff != null) {
@@ -134,7 +143,8 @@ internal object FdroidCatalog {
                 applyFdroidDiff(cached.projection, update, entry.timestamp, entry.index.packages)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: IOException) {
+            } catch (e: IOException) {
+                if (e is Temporary && e.waitMillis > 0) throw e
                 // An unavailable or invalid delta is never published; verify the full signed index instead.
                 fetchFull(repo, entry, directory)
             }
@@ -143,7 +153,7 @@ internal object FdroidCatalog {
         val snapshot = index.snapshot(repo)
         currentCoroutineContext().ensureActive()
         writeIndex(catalogFile(context, repo), index)
-        return snapshot
+        return IndexReport(snapshot)
     }
 }
 
@@ -295,6 +305,7 @@ private suspend fun fetch(repo: FdroidRepo, relative: String, target: File, ref:
         fdroidRelative(current.rawPath.removePrefix(base.rawPath))
         val conn = current.toURL().openConnection() as HttpURLConnection
         try {
+            noCache(conn)
             conn.instanceFollowRedirects = false
             conn.connectTimeout = 15000
             conn.readTimeout = 30000
@@ -331,7 +342,7 @@ private suspend fun fetch(repo: FdroidRepo, relative: String, target: File, ref:
                     }
                     return
                 }
-                429 -> throw Temporary("limit")
+                429, 503 -> throw serverFailure(status, conn.retryDelay())
                 408, in 500..599 -> throw Temporary("network")
                 else -> throw Problem("HTTP $status")
             }

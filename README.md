@@ -38,3 +38,9 @@ GitHub 令牌和 WebDAV 配置使用 Android Keystore AES-GCM 加密，关闭系
 PR 的 `Android / build` 检查测试、两种 APK 的 JNI 打包和 Release 包名、对齐及未签名状态。只有合并后的 `main` push 才上传 `mycstore-unsigned`，内容为一个三架构 `app-release-unsigned.apk`。CI 不持有签名凭据，不创建标签或 GitHub Release。外部统一发版脚本按合并 SHA 取包，单独授权后签名与发布 `MycStore-v<versionName>.apk` 和 `SHA256SUMS`。`X.Y.Z-alpha.N`、`-beta.N`、`-rc.N` 为预发布，转稳定版需明确指定 `X.Y.Z`。
 
 项目代码 © 2026 C2CWL，按 [AGPL-3.0-only](LICENSE) 授权。Gradle Wrapper 等第三方组件保留各自许可。
+
+## 0.4 更新检查
+
+手动检查单个应用或全部应用时，始终向 F-Droid 仓库重新验证签名索引，跳过 30 分钟缓存。目录请求带有 `no-cache`，签名时间戳未变时复用已验证的索引。同一轮每个仓库只同步一次，「发现」同步也会更新对应订阅。
+
+开启自动检查后，除约每 12 小时的周期检查外，距上次成功检查约 1 小时后回到前台也会检查，尝试间隔至少 15 分钟。遇到限流时按服务端提示延后检查。GitHub 含预发布和 Codeberg 现在最多分别查询 3 页（每页 30 条和 20 条）。内部检查日志保存在应用私有目录的 `check.log`。

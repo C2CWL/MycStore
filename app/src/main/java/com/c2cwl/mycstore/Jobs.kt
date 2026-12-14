@@ -8,7 +8,6 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.work.*
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -24,11 +23,18 @@ fun schedule(context: Context, on: Boolean) {
     context.manager().enqueueUniquePeriodicWork("periodic", ExistingPeriodicWorkPolicy.KEEP, request)
 }
 
-fun checkLater(context: Context, key: String) {
+internal fun checkLater(context: Context, key: String, trigger: String, force: Boolean,
+                        waits: Int = 0, delayMillis: Long = 0) {
     val request = OneTimeWorkRequestBuilder<Check>().setConstraints(online)
-        .setInputData(workDataOf("key" to key))
+        .setInputData(workDataOf("key" to key, "trigger" to trigger, "force" to force, "waits" to waits))
+        .setInitialDelay(delayMillis, TimeUnit.MILLISECONDS)
         .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 3, TimeUnit.MINUTES).build()
-    context.manager().enqueueUniqueWork(workName(key), ExistingWorkPolicy.KEEP, request)
+    val policy = when {
+        waits > 0 -> ExistingWorkPolicy.APPEND_OR_REPLACE
+        trigger == "manual" -> ExistingWorkPolicy.REPLACE
+        else -> ExistingWorkPolicy.KEEP
+    }
+    context.manager().enqueueUniqueWork(workName(key), policy, request).result.get()
 }
 
 private const val DELAY_TAG = "network-delay-"
@@ -111,35 +117,22 @@ private fun notice(context: Context, id: String, text: String) {
 
 class Sweep(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        maintain(applicationContext)
-        val selected = preferredSources(applicationContext.settings.data.first())
-        for (source in applicationContext.records().sources().filter { it.allowedUpdate(selected) })
-            checkLater(applicationContext, source.key)
+        checkStep(applicationContext, "periodic", "maintain") { maintain(applicationContext) }
+        dispatchChecks(applicationContext, applicationContext.records().sources(), "periodic")
         Result.success()
     }
 }
+
+internal fun updateNotice(context: Context, key: String, release: Release) =
+    notice(context, key, "${key.address()} · ${release.tag}")
 
 fun candidate(source: Source, release: Release) = release.tag != source.ignored && release.files.isNotEmpty()
 
 class Check(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val key = inputData.getString("key") ?: return@withContext Result.failure()
-        val dao = applicationContext.records()
-        val before = dao.source(key) ?: return@withContext Result.success()
-        if (!before.allowedUpdate(preferredSources(applicationContext.settings.data.first()))) return@withContext Result.success()
-        try {
-            val release = Catalog.latest(applicationContext, key)
-            dao.save(key, release)
-            val current = dao.source(key)
-            if (current != null && release.tag != before.latest()?.tag && candidate(current, release)) {
-                notice(applicationContext, key, "${key.address()} · ${release.tag}")
-            }
-            Result.success()
-        } catch (e: CancellationException) { throw e }
-        catch (e: Exception) {
-            dao.error(key, e.reason())
-            if (retryable(e, runAttemptCount)) Result.retry() else Result.failure()
-        }
+        runUpdateCheck(applicationContext, key, inputData.getString("trigger") ?: "periodic",
+            inputData.getBoolean("force", false), inputData.getInt("waits", 0), runAttemptCount)
     }
 }
 
