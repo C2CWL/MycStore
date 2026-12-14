@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.util.JsonReader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import java.io.File
@@ -12,13 +13,16 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.URLEncoder
 
 // The update client records quota and changes scheduling state. Icons can read that state, never write it.
 internal class IconHttp(private val context: Context, private val cache: SharedPreferences) {
     private suspend fun <T> read(
-        url: String, limit: Long, githubTree: Boolean = false, consume: (InputStream) -> T
+        url: String, limit: Long, githubTree: Boolean = false, search: SharedPreferences? = null,
+        consume: (InputStream) -> T
     ): T? {
         var uri = secureUrl(url)
+        val limits = search ?: cache
         repeat(4) { hop ->
             currentCoroutineContext().ensureActive()
             if (cache.getLong("pause", 0) > now()) throw Temporary("limit")
@@ -29,14 +33,24 @@ internal class IconHttp(private val context: Context, private val cache: SharedP
                 connection.readTimeout = 12000
                 connection.setRequestProperty("User-Agent", "MycStore-Android")
                 connection.setRequestProperty("Accept-Encoding", "identity")
-                if (githubTree && hop == 0) {
-                    require(uri.host == "api.github.com" && uri.path.startsWith("/repos/"))
+                if ((githubTree || search != null) && hop == 0) {
+                    require(uri.host == "api.github.com")
+                    require(if (search != null) uri.path == "/search/repositories" else uri.path.startsWith("/repos/"))
+                    val searchToken = search?.let { Vault(context).get("github") }
+                    if (search != null) {
+                        if (search.getLong("pause", 0) > now()) throw Temporary("limit")
+                        val last = search.getLong("last", 0L).takeIf { it > 0 }
+                        delay(scanSearchDelay(last, now(), !searchToken.isNullOrEmpty()))
+                        if (cache.getLong("pause", 0) > now()) throw Temporary("limit")
+                    }
                     val settings = context.settings.data.first()
                     val reset = settings[resetAt] ?: 0L
                     if (cache.getLong("reserve", 0) > now() || (settings[blockedUntil] ?: 0L) > now() ||
                         (reset > now() && (settings[quota]?.toIntOrNull() ?: Int.MAX_VALUE) <= 5)) throw Temporary("limit")
-                    val token = Vault(context).get("github")
+                    val token = searchToken ?: Vault(context).get("github")
                     if (token.isNotEmpty()) connection.setRequestProperty("Authorization", "Bearer $token")
+                    currentCoroutineContext().ensureActive()
+                    search?.edit()?.putLong("last", now())?.apply()
                 }
                 val status = connection.responseCode
                 val left = connection.getHeaderField("X-RateLimit-Remaining")?.toIntOrNull()
@@ -45,15 +59,18 @@ internal class IconHttp(private val context: Context, private val cache: SharedP
                 if (githubTree && left != null && left in 1..5 && reset != null) {
                     cache.edit().putLong("reserve", reset * 1000).apply()
                 }
-                val pause = iconPauseUntil(status, left, reset, connection.getHeaderField("Retry-After"), now())
+                val retry = connection.getHeaderField("Retry-After")
+                val pause = if (search != null) scanPauseUntil(status, left, reset, retry, now())
+                    else iconPauseUntil(status, left, reset, retry, now())
                 if (pause > 0) {
-                    synchronized(cache) {
-                        if (pause > cache.getLong("pause", 0)) cache.edit().putLong("pause", pause).apply()
+                    synchronized(limits) {
+                        if (pause > limits.getLong("pause", 0)) limits.edit().putLong("pause", pause).apply()
                     }
                     if (status != 200) throw Temporary("limit")
                 }
                 when (status) {
                     301, 302, 303, 307, 308 -> {
+                        if (search != null) return null
                         val location = connection.getHeaderField("Location") ?: return null
                         val next = secureUrl(uri.resolve(location).toString())
                         if (!uri.host.equals(next.host, true) &&
@@ -91,6 +108,12 @@ internal class IconHttp(private val context: Context, private val cache: SharedP
     }
 
     suspend fun json(address: String) = read(address, 4_000_000L) { it.bounded() }
+
+    suspend fun searchRepositories(term: String, limits: SharedPreferences): String {
+        val query = URLEncoder.encode(term, "UTF-8")
+        return read("https://api.github.com/search/repositories?q=$query&per_page=5", 1_000_000L,
+            search = limits) { it.bounded() } ?: throw Problem("invalid")
+    }
 
     suspend fun candidates(project: IconProject): List<String> {
         val paths = mutableListOf<String>()
