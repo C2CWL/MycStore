@@ -13,8 +13,67 @@ class ScanPolicyTest {
     private val custom = fdroid.copy(id = "custom", builtIn = false)
     private val signed = ScanCandidate(fdroid, app.pkg, listOf(listOf(a)))
 
+    private val allSources = ScanSources(listOf(fdroid, izzy, custom), false)
+
     private fun match(local: LocalApp, vararg candidates: ScanCandidate) =
         matchScan(local, candidates.groupBy { it.pkg })
+
+    @Test fun filtersByNameOrPackageIgnoringCaseAndSurroundingSpaces() {
+        val books = LocalApp("org.library.books", "Book Shelf")
+        val apps = listOf(app, books)
+        assertEquals(listOf(books), filterScanApps(apps, "  sHeLf "))
+        assertEquals(listOf(app), filterScanApps(apps, "EXAMPLE.RE"))
+        assertEquals(apps, filterScanApps(apps, "  "))
+        assertTrue(filterScanApps(apps, "[.*]").isEmpty())
+    }
+
+    @Test fun bulkActionsOnlyChangeSearchResultsAndCountEachPackageOnce() {
+        val notes = LocalApp("org.notes", "Notes")
+        val second = LocalApp("org.books", "Reader")
+        val apps = listOf(app, notes, second)
+        val readers = filterScanApps(apps, "reader")
+        val initial = ScanSelection().change(listOf(notes), true)
+        val all = initial.change(readers, true).change(readers, true)
+        assertEquals(3, all.count)
+        assertTrue(all.canFind(allSources))
+        assertEquals(apps, all.selectedApps(apps))
+        assertEquals(all, all.change(emptyList(), false))
+        assertEquals(initial, all.change(readers, false))
+        assertEquals(1, initial.count)
+    }
+
+    @Test fun refreshingAvailableAppsDropsRemovedSelectionsAndDoesNotRestoreThem() {
+        val system = LocalApp("org.system", "System")
+        val removed = LocalApp("org.removed", "Removed")
+        val apps = listOf(app, system, removed)
+        val selected = ScanSelection().change(apps, true)
+        val refreshed = selected.retainAvailable(listOf(app.copy(name = "Renamed"), LocalApp("org.new", "New")))
+        assertEquals(setOf(app.pkg), refreshed.packages)
+        assertEquals(refreshed, refreshed.retainAvailable(apps))
+        assertFalse(refreshed.retainAvailable(emptyList()).canFind(allSources))
+    }
+
+    @Test fun onlySelectedAppsAreMatchedAndOnlySelectedMissesReachGithub() {
+        val missing = LocalApp("org.notes", "Notes")
+        val skipped = app.copy(pkg = "org.ignored")
+        val apps = listOf(skipped, app, missing, LocalApp("org.other", "Other"))
+        val selected = ScanSelection().change(listOf(missing, app), true)
+        val index = listOf(signed, signed.copy(pkg = skipped.pkg)).groupBy { it.pkg }
+        val rows = selected.selectedApps(apps).map { matchScan(it, index) }
+        assertEquals(listOf(app, missing), rows.map { it.local })
+        assertEquals(listOf(ScanGroup.Signed, ScanGroup.Missing), rows.map { it.group })
+        assertEquals(listOf(missing), ScanSources(emptyList(), true).nextGithubBatch(rows, emptySet()).map { it.local })
+    }
+
+    @Test fun cannotFindSourcesInitiallyOrAfterClearingSelection() {
+        val apps = listOf(app)
+        val cleared = ScanSelection().change(apps, true).change(apps, false)
+        for (selection in listOf(ScanSelection(), cleared)) {
+            assertEquals(0, selection.count)
+            assertFalse(selection.canFind(allSources))
+            assertTrue(selection.selectedApps(apps).isEmpty())
+        }
+    }
 
     @Test fun signsOneVersionAtATimeAndRequiresEveryCurrentSigner() {
         val multiple = signed.copy(signers = listOf(listOf(b, a)))
@@ -131,9 +190,9 @@ class ScanPolicyTest {
         val missing = List(24) { match(app.copy(pkg = "org.reader.app$it")) }
         val rows = listOf(match(app, signed), match(app.copy(signer = b), signed),
             ScanRow(app, ScanGroup.Github, github = "owner/reader")) + missing
-        val first = nextGithubBatch(rows, emptySet())
+        val first = ScanSources(emptyList(), true).nextGithubBatch(rows, emptySet())
         assertEquals(missing.take(20), first)
-        assertEquals(missing.drop(20), nextGithubBatch(rows, first.map { it.local.pkg }.toSet()))
+        assertEquals(missing.drop(20), ScanSources(emptyList(), true).nextGithubBatch(rows, first.map { it.local.pkg }.toSet()))
     }
 
     @Test fun throttleReservesFiveAndRespectsBothServerDeadlines() {
@@ -155,5 +214,49 @@ class ScanPolicyTest {
         assertTrue(scanCacheFresh(1000, 999 + week))
         assertFalse(scanCacheFresh(1000, 1000 + week))
         assertFalse(scanCacheFresh(1000, 999))
+    }
+
+    @Test fun defaultSourcesAreAllSyncedReposWithGithubUnchecked() {
+        val state = FdroidUiState(repos = listOf(fdroid, izzy, custom), timestamps = mapOf("fdroid" to 10L, "izzy" to 20L))
+        val sources = state.scanSources(null)
+        assertEquals(listOf(fdroid, izzy), sources.offline)
+        assertFalse(sources.github)
+        assertFalse(state.hasScanCache(custom))
+        assertTrue(state.hasScanCache(fdroid))
+    }
+
+    @Test fun savedSourcesIgnoreRemovedReposAndKeepExplicitEmptyChoice() {
+        val state = FdroidUiState(repos = listOf(fdroid, custom),
+            timestamps = mapOf("fdroid" to 10L, "izzy" to 20L, "custom" to 30L))
+        val saved = state.scanSources(setOf("izzy", "custom", SCAN_GITHUB, "removed"))
+        assertEquals(listOf(custom), saved.offline)
+        assertTrue(saved.github)
+        assertEquals(setOf("custom", SCAN_GITHUB), saved.ids)
+        val none = state.scanSources(emptySet())
+        assertTrue(none.ids.isEmpty())
+        assertFalse(ScanSelection().change(listOf(app), true).canFind(none))
+        assertFalse(ScanSelection().canFind(allSources))
+        assertTrue(ScanSelection().change(listOf(app), true).canFind(ScanSources(emptyList(), true)))
+    }
+
+    @Test fun githubBatchIsEmptyUnlessGithubIsSelected() {
+        val missing = listOf(ScanRow(app, ScanGroup.Missing))
+        assertTrue(ScanSources(listOf(fdroid), false).nextGithubBatch(missing, emptySet()).isEmpty())
+        assertEquals(missing, ScanSources(emptyList(), true).nextGithubBatch(missing, emptySet()))
+    }
+
+    @Test fun onlySelectedSourcesAreLoadedAndGithubOnlyLoadsNothing() = kotlinx.coroutines.runBlocking {
+        val loaded = mutableListOf<String>()
+        val load: suspend (FdroidRepo, Set<String>) -> ScanCatalog? = { repo, _ ->
+            loaded += repo.id
+            ScanCatalog(emptyMap(), listOf(ScanCandidate(repo, app.pkg, listOf(listOf(a)))))
+        }
+        val only = ScanSources(listOf(izzy), false).matchTargets(listOf(app), emptySet(), load) { a }
+        assertEquals(listOf("izzy"), loaded)
+        assertEquals(izzy, only.rows.single().candidate?.repo)
+        loaded.clear()
+        val githubOnly = ScanSources(emptyList(), true).matchTargets(listOf(app), emptySet(), load) { a }
+        assertTrue(loaded.isEmpty())
+        assertEquals(ScanGroup.Missing, githubOnly.rows.single().group)
     }
 }
