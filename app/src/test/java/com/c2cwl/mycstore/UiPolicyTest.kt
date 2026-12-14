@@ -48,6 +48,33 @@ class UiPolicyTest {
         assertEquals(listOf(error), groups[HomeGroup.Error])
     }
 
+    @Test fun recentCatalogHonorsDatesDuplicatesAndSourceLocks() {
+        val repo = FdroidRepo("first", "First", "https://example.org", "a".repeat(64), false)
+        val first = FdroidApp(repo, "org.app", "First", "", emptyList(), emptyList(), lastUpdated = 10)
+        val newer = first.copy(repo = repo.copy(id = "next"), lastUpdated = 20)
+        val other = first.copy(packageName = "org.other", lastUpdated = 15)
+        val all = listOf(first, newer, other, other.copy(packageName = "org.unknown", lastUpdated = null))
+        assertEquals(listOf(newer, other), recentlyUpdated(all, emptyMap()))
+        val pinned = mapOf("org.app" to fdroidSourceKey("first", "org.app"))
+        assertEquals(listOf(other, first), recentlyUpdated(all, pinned))
+        assertEquals(listOf(other), recentlyUpdated(all, mapOf("org.app" to "GitHub|0|a/b")))
+    }
+
+    @Test fun quickActionRequiresOneEligibleAssetAndRespectsTrust() {
+        val file = Asset(1, "free-v2.apk", 32, null)
+        val release = Release("v2", listOf(file), false, "")
+        val row = Source("GitHub|0|org/app", pkg = "org.app", signer = "pin", variant = variant(file.name, "v2"))
+        val local = Identity("org.app", 1, "pin", "v1")
+        assertEquals(file, row.quickAsset(release, local))
+        assertNull(row.quickAsset(release, local.copy(signer = "other")))
+        assertNull(row.quickAsset(release, local.copy(name = "v3")))
+        assertNull(row.copy(ignored = "v2").quickAsset(release, local))
+        assertNull(row.copy(error = "network").quickAsset(release, local))
+        assertNull(row.quickAsset(release.copy(files = listOf(file, file.copy(id = 2))), local))
+        assertNull(row.copy(variant = "paid").quickAsset(release, local))
+        assertNull(row.copy(key = "F-Droid|0|org.app").quickAsset(release.copy(tag = "2"), local))
+    }
+
     @Test fun onlyOpenExistingDetailFromExpectedAction() {
         val key = "GitHub|0|a/b"
         assertEquals(key, detailTarget(SHOW_DETAIL, key, setOf(key)))

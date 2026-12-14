@@ -1,5 +1,6 @@
 package com.c2cwl.mycstore
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -57,15 +58,17 @@ internal fun StoreNavigation(labels: List<String>, current: Int, select: (Int) -
         Row(Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 6.dp).selectableGroup()) {
             for (tab in listOf(0, 1, 2, 4, 3)) {
                 val selected = tab == current
-                val ink = if (selected) p.tintInk else p.muted
+                val ink = animateColorAsState(if (selected) p.btnInk else p.muted, label = "Tab ink").value
+                val fill = animateColorAsState(if (selected) p.accent else Color.Transparent, label = "Tab background").value
                 Column(
                     Modifier.weight(1f).heightIn(min = 54.dp).clip(RoundedCornerShape(24.dp))
-                        .background(if (selected) p.tint else Color.Transparent)
+                        .background(fill)
                         .selectable(selected, role = Role.Tab) { select(tab) }.padding(vertical = 3.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
-                    StoreIcon(tab, ink, Modifier.size(22.dp))
+                    StoreIcon(tab, ink, Modifier.size(24.dp))
+                    Spacer(Modifier.height(2.dp))
                     BasicText(labels[tab], style = TextStyle(color = ink, fontSize = 11.sp,
                         textAlign = TextAlign.Center, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal))
                 }
@@ -75,15 +78,20 @@ internal fun StoreNavigation(labels: List<String>, current: Int, select: (Int) -
 }
 
 @Composable
-internal fun StoreFilter(label: String, selected: Boolean, click: () -> Unit) {
+internal fun StoreFilter(label: String, selected: Boolean, icon: Int? = null, click: () -> Unit) {
     val p = colors.current
-    Box(
+    Row(
         Modifier.clip(RoundedCornerShape(24.dp))
             .border(1.dp, if (selected) p.tint else p.hairline, RoundedCornerShape(24.dp))
             .background(if (selected) p.tint else p.surface)
             .selectable(selected, role = Role.Tab, onClick = click)
-            .sizeIn(minWidth = 48.dp, minHeight = 48.dp).padding(horizontal = 14.dp), contentAlignment = Alignment.Center
-    ) { TextLine(label, 13, if (selected) p.tintInk else p.muted, bold = selected) }
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp).padding(horizontal = 13.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        val ink = if (selected) p.tintInk else p.muted
+        if (icon != null) StoreIcon(if (selected) 5 else icon, ink, Modifier.size(18.dp))
+        TextLine(label, 13, ink, bold = selected)
+    }
 }
 
 @Composable
@@ -196,6 +204,22 @@ internal fun StoreIcon(kind: Int, color: Color, modifier: Modifier) {
                 line(14 to 3, 21 to 3, 21 to 10, 14 to 10, 14 to 3)
                 line(3 to 14, 10 to 14, 10 to 21, 3 to 21, 3 to 14)
                 line(14 to 21, 14 to 15, 18 to 15, 18 to 19, 21 to 19)
+            }
+            17 -> {
+                line(3 to 4, 21 to 4, 21 to 20, 3 to 20, 3 to 4)
+                drawCircle(color, 2 * u, at(9, 9), style = stroke)
+                line(3 to 18, 9 to 13, 12 to 16, 16 to 11, 21 to 16)
+            }
+            18 -> {
+                line(4 to 5, 20 to 5, 20 to 21, 4 to 21, 4 to 5)
+                line(4 to 10, 20 to 10)
+                line(8 to 3, 8 to 7)
+                line(16 to 3, 16 to 7)
+            }
+            19 -> {
+                line(4 to 7, 12 to 3, 20 to 7, 12 to 11, 4 to 7)
+                line(4 to 7, 4 to 17, 12 to 21, 20 to 17, 20 to 7)
+                line(12 to 11, 12 to 21)
             }
             5 -> line(5 to 12, 10 to 17, 19 to 8)
             else -> {

@@ -109,7 +109,12 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
             try {
                 val key = sourceKey(kind, text, preview)
                 try {
-                    lookup.value = key to Catalog.latest(app, key)
+                    val result = Catalog.latest(app, key)
+                    if (fdroidPackage(key) != null) fdOperations.withLock {
+                        val repo = FdroidCatalog.repos(app).firstOrNull { it.id == fdroidRepoId(key) }
+                        if (repo != null) FdroidCatalog.cached(app, repo)?.let { publishCatalog(repo, it) }
+                    }
+                    lookup.value = key to result
                 } catch (e: Problem) {
                     CheckLog.write(app, "discover", key, "error:${e.reason}")
                     throw e
@@ -134,6 +139,13 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun publishCatalog(repo: FdroidRepo, snapshot: FdroidSnapshot) {
+        fdBrowser.update { old ->
+            old.copy(apps = old.apps.filterNot { it.repo.id == repo.id } + snapshot.apps,
+                timestamps = old.timestamps + (repo.id to snapshot.timestamp))
+        }
+    }
+
     internal fun syncFdroid(repo: FdroidRepo) = action {
         if (!fdBrowser.value.initialized) fdOperations.withLock {
             if (!fdBrowser.value.initialized) readFdroid()
@@ -150,10 +162,7 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
                 val snapshot = report.snapshot
                 fdOperations.withLock {
                     if (repo !in FdroidCatalog.repos(app)) return@withRepoRound
-                    fdBrowser.update { old ->
-                        old.copy(apps = old.apps.filterNot { it.repo.id == repo.id } + snapshot.apps,
-                            timestamps = old.timestamps + (repo.id to snapshot.timestamp))
-                    }
+                    publishCatalog(repo, snapshot)
                     message.value = "repo_synced"
                 }
                 checkStep(app, "discover", "repo|${repo.id}") {

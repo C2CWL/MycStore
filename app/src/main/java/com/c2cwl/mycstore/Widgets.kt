@@ -135,7 +135,7 @@ internal fun Modifier.press(click: () -> Unit, label: String? = null): Modifier 
         tint -> SolidColor(p.tint)
         else -> SolidColor(p.surface2)
     }
-    Row(modifier.press(click).clip(RoundedCornerShape(15.dp)).background(fill)
+    Row(modifier.press(click).clip(RoundedCornerShape(24.dp)).background(fill)
         .heightIn(min = 48.dp).widthIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically) {
@@ -214,23 +214,21 @@ internal fun Badge(name: String) {
 }
 
 private val gradients = listOf(
-    listOf(Color(0xFFFF8A5B), Color(0xFFE8504F)), listOf(Color(0xFF5B8CFF), Color(0xFF3A56D4)),
-    listOf(Color(0xFF2FC4A5), Color(0xFF0E8A78)), listOf(Color(0xFFB06CFF), Color(0xFF6C3DD6)),
-    listOf(Color(0xFFFFC247), Color(0xFFF08A1C)), listOf(Color(0xFF4CC9F0), Color(0xFF2478C8)),
-    listOf(Color(0xFFF472B6), Color(0xFFC2307F))
+    listOf(Color(0xFFC04A36), Color(0xFF962348)), listOf(Color(0xFF3968C5), Color(0xFF343698)),
+    listOf(Color(0xFF087D70), Color(0xFF07534C)), listOf(Color(0xFF8650BD), Color(0xFF522BAD)),
+    listOf(Color(0xFFA76410), Color(0xFF8D3A1D)), listOf(Color(0xFF197198), Color(0xFF134A87)),
+    listOf(Color(0xFFB64176), Color(0xFF8B2459))
 )
-internal fun tileColors(name: String) = gradients[Math.floorMod(name.hashCode(), gradients.size)]
+internal fun tileColors(seed: String) = gradients[avatarIndex(seed, gradients.size)]
 
 @Composable
-internal fun Tile(name: String, side: Int = 46, logo: Boolean = false) {
+internal fun Tile(name: String, side: Int = 46, logo: Boolean = false, seed: String = name) {
     val p = colors.current
-    val colors = if (logo) listOf(p.accent2, p.accent) else tileColors(name)
-    val letters = name.filter { it.isLetterOrDigit() }
-    val initials = letters.filter(Char::isUpperCase).takeIf { it.length >= 2 } ?: letters
+    val colors = if (logo) listOf(p.accent2, p.accent) else tileColors(seed)
     Box(Modifier.size(side.dp).shadow(3.dp, RoundedCornerShape((side * .3f).dp))
         .background(Brush.linearGradient(colors)).clearAndSetSemantics { }, contentAlignment = Alignment.Center) {
         if (logo) StoreIcon(6, p.btnInk, Modifier.size(24.dp))
-        else TextLine(initials.take(2).uppercase().ifEmpty { "AP" }, side * 2 / 5, Color.White, true)
+        else TextLine(avatarLetters(name), side * 2 / 5, Color.White, true)
     }
 }
 

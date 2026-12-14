@@ -6,6 +6,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.layout.*
@@ -32,6 +39,7 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.time.ZoneId
 import java.util.Locale
 
 private const val RESULTS_PER_PAGE = 12
@@ -91,6 +99,11 @@ internal fun FdroidDiscovery(
     val visiblePage = page.coerceIn(0, totalPages - 1)
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        if (showCurated.isNotEmpty()) {
+            Spotlight(p.t("编辑精选", "Featured"), showCurated.map { it.lead(state.selected) }, false) {
+                pickedPackage = it.packageName
+            }
+        }
         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
             Field(p.t("搜索名称、包名或关键词", "Search name, package or keywords"), query, search = true) { query = it.take(160); page = 0 }
             Hint(p.t("只搜索本机缓存，不会向仓库发送搜索内容。", "Searches run locally and are never sent to repositories."))
@@ -104,13 +117,13 @@ internal fun FdroidDiscovery(
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             LazyRow(Modifier.weight(1f).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 item {
-                    StoreFilter(p.t("全部仓库", "All repositories"), repoId.isEmpty()) {
+                    StoreFilter(p.t("全部仓库", "All repositories"), repoId.isEmpty(), 2) {
                         repoId = ""; category = ""; page = 0
                     }
                 }
                 items(state.repos.size, key = { state.repos[it].id }) { index ->
                     val repo = state.repos[index]
-                    StoreFilter(repo.name, repoId == repo.id) { repoId = repo.id; category = ""; page = 0 }
+                    StoreFilter(repo.name, repoId == repo.id, 14) { repoId = repo.id; category = ""; page = 0 }
                 }
             }
             Button(p.t("管理仓库", "Manage repositories"), tint = true, icon = 3) { showRepos = true }
@@ -118,28 +131,10 @@ internal fun FdroidDiscovery(
         if (categories.isNotEmpty()) {
             Heading(p.t("分类", "Categories"))
             LazyRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                item { StoreFilter(p.t("全部分类", "All categories"), category.isEmpty()) { category = ""; page = 0 } }
+                item { StoreFilter(p.t("全部分类", "All categories"), category.isEmpty(), 2) { category = ""; page = 0 } }
                 items(categories.size, key = { categories[it].first }) { index ->
                     val (name, count) = categories[index]
-                    StoreFilter("${categoryName(name)} · $count", category == name) { category = name; page = 0 }
-                }
-            }
-        }
-        if (showCurated.isNotEmpty()) {
-            Heading(p.t("编辑精选", "Featured"))
-            Hint(p.t("固定精选，不使用个人数据或使用记录。", "An editorial selection. No personal data or history is used."))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                items(showCurated.size, key = { showCurated[it].packageName }) { index ->
-                    val group = showCurated[index]
-                    val app = group.sources.first()
-                    Box(Modifier.width(160.dp)) {
-                        Card {
-                            Tile(app.name.ifBlank { group.packageName }, 50)
-                            CompactText(app.name.ifBlank { group.packageName }, 16, 2)
-                            CompactText(app.summary, 13, 2)
-                            Button(p.t("查看来源", "View sources")) { pickedPackage = group.packageName }
-                        }
-                    }
+                    StoreFilter("${categoryName(name)} · $count", category == name, categoryIcon(name)) { category = name; page = 0 }
                 }
             }
         }
@@ -151,6 +146,17 @@ internal fun FdroidDiscovery(
                 else {
                     Hint(p.t("暂无缓存。选择官方 F-Droid、IzzyOnDroid 或自定义仓库，手动同步后即可离线浏览。",
                         "No cached catalog yet. Sync official F-Droid, IzzyOnDroid or a custom repository to browse offline."))
+                    for (repo in state.repos.filter { it.builtIn }) {
+                        Row(Modifier.fillMaxWidth().background(p.surface2, RoundedCornerShape(18.dp)).padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            IconBlock(9)
+                            Column(Modifier.weight(1f)) {
+                                TextLine(repo.name, 15, bold = true)
+                                Caption(p.t("内置指纹", "Built-in pin"))
+                            }
+                            Button(p.t("同步", "Sync"), active = true, icon = 11) { model.syncFdroid(repo) }
+                        }
+                    }
                     Button(p.t("选择仓库", "Choose repositories")) { showRepos = true }
                 }
             }
@@ -160,25 +166,32 @@ internal fun FdroidDiscovery(
                 val to = minOf(from + RESULTS_PER_PAGE, apps.size)
                 Hint(p.t("${apps.size} 个应用 · ${from + 1}–$to", "${apps.size} apps · ${from + 1}–$to"))
                 ResultPager(visiblePage, totalPages) { page = it }
-                apps.subList(from, to).forEach { group ->
-                    key(group.packageName) {
-                        val selected = state.selected[group.packageName]
-                        val lead = group.sources.firstOrNull { fdroidSourceKey(it.repo.id, it.packageName) == selected }
-                            ?: group.sources.first()
-                        Row(Modifier.fillMaxWidth().press({ pickedPackage = group.packageName },
-                            p.t("来源与版本", "Sources & versions")).panel().padding(13.dp),
-                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            val name = lead.name.ifBlank { group.packageName }
-                            Tile(name)
-                            Column(Modifier.weight(1f)) {
-                                TextLine(name, 16, bold = true)
-                                Caption(group.packageName)
-                                if (lead.summary.isNotBlank()) CompactText(lead.summary, 13, 2)
-                            }
-                            Column(Modifier.widthIn(max = 112.dp), horizontalAlignment = Alignment.End) {
-                                if (group.sources.size > 1) Chip(p.t("${group.sources.size} 个来源", "${group.sources.size} sources"))
-                                else Badge(lead.repo.name)
-                                TextLine(p.t("来源与版本 ›", "Sources & versions ›"), 12, p.tintInk, true)
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val columns = when {
+                        maxWidth >= 720.dp -> 4
+                        maxWidth >= 510.dp -> 3
+                        maxWidth >= 270.dp -> 2
+                        else -> 1
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        for (row in apps.subList(from, to).chunked(columns)) {
+                            Row(Modifier.fillMaxWidth().height(IntrinsicSize.Max),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                for (group in row) key(group.packageName) {
+                                    val lead = group.lead(state.selected)
+                                    Column(Modifier.weight(1f).fillMaxHeight().press({ pickedPackage = group.packageName },
+                                        p.t("来源与版本", "Sources & versions")).panel(24).padding(14.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        CatalogIcon(lead)
+                                        CompactText(lead.name, 16, 2)
+                                        if (lead.summary.isNotBlank()) CompactText(lead.summary, 13, 2)
+                                        Spacer(Modifier.weight(1f))
+                                        Badge(lead.repo.name)
+                                        if (group.sources.size > 1) Caption(p.t("${group.sources.size} 个来源",
+                                            "${group.sources.size} sources"), p.tintInk)
+                                    }
+                                }
+                                repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                             }
                         }
                     }
@@ -198,6 +211,14 @@ internal fun FdroidDiscovery(
         },
         close = { showRepos = false }
     )
+    CatalogSelection(model, state, pickedPackage, { pickedPackage = "" }, onOpenSource, onDownloads)
+}
+
+@Composable
+internal fun CatalogSelection(
+    model: StoreModel, state: FdroidUiState, pickedPackage: String, close: () -> Unit,
+    onOpenSource: (String) -> Unit, onDownloads: () -> Unit
+) {
     if (pickedPackage.isNotEmpty()) {
         val allSources = remember(state.apps, pickedPackage) { state.apps.filter { it.packageName == pickedPackage } }
         CatalogAppDialog(
@@ -205,9 +226,9 @@ internal fun FdroidDiscovery(
             packageName = pickedPackage,
             sources = allSources,
             selected = state.selected[pickedPackage],
-            close = { pickedPackage = "" },
+            close = close,
             open = { app, version ->
-                pickedPackage = ""
+                close()
                 if (version == null && state.selected[app.packageName] == fdroidSourceKey(app.repo.id, app.packageName)) {
                     onOpenSource(fdroidSourceKey(app.repo.id, app.packageName))
                 } else {
@@ -369,8 +390,16 @@ private fun CatalogAppDialog(
     }
     CatalogDialog(back) {
         item {
-            Heading(chosen?.name?.ifBlank { packageName } ?: sources.firstOrNull()?.name?.ifBlank { packageName } ?: packageName)
-            Hint(packageName)
+            val app = chosen ?: sources.firstOrNull { fdroidSourceKey(it.repo.id, packageName) == selected }
+                ?: sources.firstOrNull()
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                if (app != null) CatalogIcon(app, 68)
+                Column(Modifier.weight(1f)) {
+                    Heading(app?.name ?: packageName)
+                    if (app?.name != packageName) Hint(packageName)
+                    app?.author?.let { Hint(it) }
+                }
+            }
         }
         if (sources.isEmpty()) item { Hint(p.t("该应用已不在目录中。", "This app is no longer in the catalog.")) }
         else if (chosen == null) {
@@ -425,6 +454,7 @@ private fun CatalogAppDialog(
                     Hint(p.t("选择具体版本可预览并确认下载。", "Choose a specific version to review and confirm its download."))
                 }
             }
+            if (chosen.artwork.screenshots.isNotEmpty()) item { ScreenshotGallery(chosen.artwork.screenshots) }
             if (versions.isEmpty()) item { Hint(p.t("此来源没有可展示的安装包版本。", "This source has no APK versions to show.")) }
             items(minOf(visibleVersions, versions.size)) { index ->
                 val version = versions[index]
@@ -434,9 +464,9 @@ private fun CatalogAppDialog(
                     if (version.preview) Chip(p.t("预发布", "Preview"), Tone.Warn)
                     TextLine(version.name.ifBlank { version.code.toString() }, 17, bold = true)
                     Hint(p.t("版本号", "Version code") + " ${version.code} · " + Formatter.formatFileSize(context, version.size))
-                    Hint(p.t("Android API", "Android API") + " ${version.minSdk}" +
-                        (version.maxSdk?.let { "–$it" } ?: "+") +
-                        if (version.abis.isEmpty()) "" else " · " + version.abis.joinToString(", "))
+                    if (version.minSdk > 0) Hint("Android API ${version.minSdk}" + (version.maxSdk?.let { "–$it" } ?: "+"))
+                    else version.maxSdk?.let { Hint("Android API ≤ $it") }
+                    if (version.abis.isNotEmpty()) Hint(version.abis.joinToString(", "))
                     if (version.notes.isNotBlank()) CompactText(version.notes.take(400), 14, 3)
                     if (!compatible) TextLine(p.t("与此设备不兼容", "Not compatible with this device"), 14, p.danger)
                     else Button(p.t("选择此版本", "Choose version")) {
@@ -495,7 +525,8 @@ private fun Heading(title: String) {
 private fun CompactText(text: String, size: Int, lines: Int) {
     val p = colors.current
     BasicText(text, maxLines = lines, overflow = TextOverflow.Ellipsis,
-        style = TextStyle(color = if (size >= 16) p.ink else p.muted, fontSize = size.sp, lineHeight = (size + 6).sp))
+        style = TextStyle(color = if (size >= 16) p.ink else p.muted, fontSize = size.sp, lineHeight = (size + 6).sp,
+            fontWeight = if (size >= 16) FontWeight.Bold else FontWeight.Normal))
 }
 
 @Composable
@@ -532,5 +563,70 @@ private fun catalogError(code: String): String {
         "network" -> p.t("网络连接失败。", "Network connection failed.")
         "space", "size", "invalid", "redirect", "limit" -> p.label(code)
         else -> p.t("同步失败，未替换现有目录。", "Sync failed. The saved catalog was not replaced.")
+    }
+}
+
+private fun CatalogGroup.lead(selected: Map<String, String>) =
+    sources.firstOrNull { fdroidSourceKey(it.repo.id, packageName) == selected[packageName] } ?: sources.first()
+
+private fun categoryIcon(name: String) = when (name.lowercase(Locale.ROOT)) {
+    "internet", "connectivity" -> 14
+    "graphics", "multimedia", "theming" -> 17
+    "navigation" -> 1
+    "security" -> 9
+    "time" -> 18
+    "system", "development" -> 3
+    "sports & health", "games" -> 13
+    else -> 2
+}
+
+@Composable
+internal fun Spotlight(title: String, apps: List<FdroidApp>, dated: Boolean, open: (FdroidApp) -> Unit) {
+    if (apps.isEmpty()) return
+    val p = colors.current
+    val pager = rememberPagerState { apps.size }
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically) {
+            Heading(title)
+            if (apps.size > 1) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                repeat(apps.size) { index ->
+                    val on = index == pager.currentPage
+                    Box(Modifier.size(if (on) 16.dp else 5.dp, 5.dp)
+                        .background(if (on) p.accent else p.faint.copy(alpha = .45f), RoundedCornerShape(4.dp)))
+                }
+            }
+        }
+        HorizontalPager(state = pager, pageSpacing = 12.dp, key = { apps[it].packageName },
+            contentPadding = PaddingValues(end = if (apps.size == 1) 0.dp else 28.dp)) { index ->
+            val app = apps[index]
+            val shades = tileColors(app.packageName)
+            Column(Modifier.fillMaxWidth()
+                .press({ open(app) }, p.t("查看来源与版本", "View sources and versions"))
+                .clip(RoundedCornerShape(26.dp))
+                .background(Brush.linearGradient(listOf(p.hero1, shades.last())))
+                .drawBehind {
+                    drawCircle(Color.White.copy(alpha = .06f), size.height * .8f, Offset(size.width, 0f))
+                    drawCircle(Color.White.copy(alpha = .06f), size.height * .46f, Offset(size.width * .88f, size.height * .27f))
+                }.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    CatalogIcon(app, 68)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        BasicText(app.name, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold))
+                        Caption(app.repo.name, Color.White.copy(alpha = .85f))
+                    }
+                }
+                if (app.summary.isNotBlank()) BasicText(app.summary, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    style = TextStyle(color = Color.White, fontSize = 14.sp, lineHeight = 20.sp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    if (dated) app.lastUpdated?.let {
+                        Caption(formatReleaseTime(it, ZoneId.systemDefault(), true), Color.White)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextLine(p.t("查看应用  ›", "View app  ›"), 13, Color.White, true)
+                }
+            }
+        }
     }
 }

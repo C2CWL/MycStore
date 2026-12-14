@@ -53,11 +53,21 @@ fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consu
     val context = LocalContext.current
     val epoch by model.epoch.collectAsStateWithLifecycle()
     val inspected by model.inspected.collectAsStateWithLifecycle(emptyList())
-    val groups by produceState<Map<HomeGroup, List<Source>>>(emptyMap(), checkedSources, inspected, epoch) {
+    val inspectedBySource = remember(inspected) {
+        inspected.groupBy { it.source }.mapNotNull { (key, rows) ->
+            rows.map { it.pkg }.filter(String::isNotBlank).distinct().singleOrNull()?.let { key to it }
+        }.toMap()
+    }
+    val activity by produceState(HomeActivity(), checkedSources, inspected, epoch) {
         value = withContext(Dispatchers.IO) {
-            homeGroups(checkedSources, inspected) { pkg -> runCatching { installed(context, pkg)?.code }.getOrNull() }
+            val locals = mutableMapOf<String, Identity>()
+            val rows = homeGroups(checkedSources, inspected) { pkg ->
+                runCatching { installed(context, pkg) }.getOrNull()?.also { locals[pkg] = it }?.code
+            }
+            HomeActivity(rows, locals)
         }
     }
+    val groups = activity.groups
     val hints = HomeGroup.entries.flatMap { groups[it].orEmpty() }
     val tasks by model.tasks.collectAsStateWithLifecycle(emptyList())
     val sourceByKey = remember(sources) { sources.associateBy { it.key } }
@@ -67,16 +77,22 @@ fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consu
     val p = remember(dark, zh) { Palette(dark, zh) }
     val labels = if (zh) listOf("首页", "发现", "应用", "设置", "下载") else listOf("Home", "Discover", "Apps", "Settings", "Downloads")
     val catalog by model.fdState.collectAsStateWithLifecycle()
-    val names = remember(catalog.apps, sources) {
-        val wanted = sources.mapNotNull { fdroidPackage(it.key) }.toSet()
+    val lookup by model.lookup.collectAsStateWithLifecycle()
+    val entries = remember(catalog.apps, sources, lookup?.first) {
+        val wanted = sources.mapNotNull { fdroidPackage(it.key) }.toMutableSet()
+        lookup?.first?.let { fdroidPackage(it) }?.let { wanted.add(it) }
         buildMap {
             if (wanted.isNotEmpty()) for (app in catalog.apps) {
-                if (app.packageName !in wanted || app.name.isBlank()) continue
-                put("$FDROID_REPO_KIND|0|${app.repo.id}/${app.packageName}", app.name)
-                if (app.repo.builtIn && app.repo.name == "F-Droid") put("F-Droid|0|${app.packageName}", app.name)
+                if (app.packageName !in wanted) continue
+                put(fdroidSourceKey(app.repo.id, app.packageName), app)
+                if (app.repo.id == "fdroid") put("F-Droid|0|${app.packageName}", app)
             }
         }
     }
+    val recent by produceState(emptyList<FdroidApp>(), catalog.apps, catalog.selected) {
+        value = withContext(Dispatchers.Default) { recentlyUpdated(catalog.apps, catalog.selected) }
+    }
+    var homePackage by rememberSaveable { mutableStateOf("") }
     var adding by rememberSaveable { mutableStateOf(false) }
     var search by rememberSaveable { mutableStateOf("") }
     var route by rememberSaveable(stateSaver = listSaver<StoreRoute, Any>(
@@ -94,6 +110,7 @@ fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consu
     val pageState = rememberSaveableStateHolder()
     LaunchedEffect(model) { model.loadFdroid() }
     fun go(tab: Int) {
+        homePackage = ""
         pendingDetail = ""
         route = StoreRoute(tab)
     }
@@ -144,7 +161,11 @@ fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consu
             bars.isAppearanceLightNavigationBars = !dark
         }
     }
-    CompositionLocalProvider(colors provides p, catalogNames provides names) {
+    CompositionLocalProvider(colors provides p, catalogApps provides entries,
+        inspectedPackages provides inspectedBySource, iconEpoch provides epoch) {
+        if (route.tab == 0) CatalogSelection(model, catalog, homePackage, { homePackage = "" }, { key ->
+            if (key in sourceByKey) route = route.openDetail(key) else pendingDetail = key
+        }, { downloadFilter = 0; go(4) })
         if (adding) AddSheet(model, sources, { adding = false }) { key ->
             adding = false
             if (key in sourceByKey) route = route.openDetail(key) else pendingDetail = key
@@ -235,6 +256,9 @@ fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consu
                                                 StoreStat(tasks.count { it.state == "ready" }, p.t("已校验", "Verified"), 9, Modifier.weight(1f)) { downloadFilter = 2; go(4) }
                                             }
                                         }
+                                        if (recent.isNotEmpty()) item {
+                                            Spotlight(p.t("最近更新", "Recently updated"), recent, true) { homePackage = it.packageName }
+                                        }
                                         for (group in HomeGroup.entries) {
                                             val rows = groups[group].orEmpty()
                                             if (rows.isEmpty()) continue
@@ -251,7 +275,20 @@ fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consu
                                                 }
                                             }
                                             items(rows, key = { it.key }) {
-                                                SubscriptionRow(it, preferredSourceLabel(it.key, catalog.repos), true) { route = route.openDetail(it.key) }
+                                                val row = it
+                                                val local = if (group == HomeGroup.Upgrade)
+                                                    (row.updatePackage() ?: inspectedBySource[row.key])?.let { activity.locals[it] } else null
+                                                val open = { route = route.openDetail(row.key) }
+                                                SubscriptionRow(row, preferredSourceLabel(row.key, catalog.repos), true, local, {
+                                                    val latest = row.latest()
+                                                    val file = latest?.let { row.quickAsset(it, local) }
+                                                    if (latest == null || file == null || row.pkg.isEmpty()) open()
+                                                    else {
+                                                        model.queue(row, latest, file)
+                                                        downloadFilter = 0
+                                                        go(4)
+                                                    }
+                                                }, open)
                                             }
                                         }
                                     }
@@ -265,7 +302,8 @@ fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consu
                                     }
                                     2 -> {
                                         item { Field(p.t("搜索来源或包名", "Search sources or packages"), search, search = true) { search = it } }
-                                        val rows = activeSources.filter { it.key.contains(search, true) || it.pkg.contains(search, true) }
+                                        val rows = activeSources.filter { it.key.contains(search, true) || it.pkg.contains(search, true) ||
+                                            entries[it.key]?.name?.contains(search, true) == true }
                                         if (rows.isEmpty()) item { Hint(p.t("暂无匹配，去发现页添加来源。", "No matches. Add a source in Discover.")) }
                                         items(rows, key = { it.key }) { row ->
                                             SubscriptionRow(row, preferredSourceLabel(row.key, catalog.repos), false) { route = route.openDetail(row.key) }
@@ -379,7 +417,7 @@ private fun Discover(model: StoreModel, sources: List<Source>, apps: (String) ->
         Card {
             Hint(p.t("选择来源类型", "Choose a provider"))
             FlowRow(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                providers.forEach { StoreFilter(it, it == kind) { kind = it; manual = true } }
+                providers.forEach { StoreFilter(it, it == kind, 14) { kind = it; manual = true } }
             }
             Field(when {
                 quick && !manual -> p.t("项目网址、owner/repo、包名或 JSON 网址", "URL, owner/repo, package or JSON URL")
@@ -416,7 +454,7 @@ private fun Discover(model: StoreModel, sources: List<Source>, apps: (String) ->
         }
         result?.takeIf { !quick || it.first == runCatching { sourceKey(kind, lookupInput, preview) }.getOrNull() }?.let { (key, release) -> Card {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Tile(key.address().substringAfterLast('/'))
+                SourceIcon(sources.firstOrNull { it.key == key } ?: Source(key))
                 Column(Modifier.weight(1f)) {
                     TextLine(key.address(), bold = true)
                     Badge(if (fdroidRepoId(key) == "izzy") "IzzyOnDroid" else key.substringBefore('|'))
@@ -481,13 +519,14 @@ private fun TaskCard(model: StoreModel, task: Transfer, source: Source, privileg
     val fraction = animateFloatAsState(percent / 100f, tween(140, easing = LinearEasing), label = "download progress")
     Card {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (task.state == "ready") Tile(source.displayName(), 44)
-            else StoreTransferIcon({ fraction.value }, false)
+            SourceIcon(source, 44)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                TextLine(asset.name, 17, bold = true)
+                TextLine(source.displayName(), 17, bold = true)
                 Hint("${fdroidPackage(task.source) ?: task.source.address()} · ${task.tag}")
+                Hint(asset.name)
             }
-            Box(Modifier.widthIn(max = 104.dp)) {
+            Column(Modifier.widthIn(max = 104.dp), horizontalAlignment = Alignment.End) {
+                if (task.state != "ready") StoreTransferIcon({ fraction.value }, false)
                 val waiting = offline == true && (task.state == "queued" || canExpediteDownload(task.state, task.error))
                 Chip(if (waiting) p.t("等待网络", "Waiting for network") else p.label(task.state), when (task.state) {
                     "failed" -> Tone.Bad
@@ -645,11 +684,32 @@ private fun AddSheet(model: StoreModel, sources: List<Source>, close: () -> Unit
     }
 }
 
-private val catalogNames = staticCompositionLocalOf<Map<String, String>> { emptyMap() }
+private data class HomeActivity(
+    val groups: Map<HomeGroup, List<Source>> = emptyMap(), val locals: Map<String, Identity> = emptyMap()
+)
 
 @Composable
 internal fun Source.displayName(): String {
-    catalogNames.current[key]?.let { return it }
+    catalogApps.current[key]?.let { return it.name }
+    val pkg = updatePackage() ?: inspectedPackages.current[key]
+    if (pkg != null) {
+        val pm = LocalContext.current.packageManager
+        val epoch = iconEpoch.current
+        val label by androidx.compose.runtime.key(pkg) {
+            produceState<String?>(null, epoch) {
+                value = withContext(Dispatchers.IO) {
+                    @Suppress("DEPRECATION")
+                    runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }
+                        .getOrNull()?.takeIf(String::isNotBlank)
+                }
+            }
+        }
+        label?.let { return it }
+    }
+    return fallbackName()
+}
+
+internal fun Source.fallbackName(): String {
     val address = fdroidPackage(key) ?: key.address()
     return if (key.startsWith("JSON|")) runCatching { java.net.URI(address).host }.getOrNull() ?: address
     else address.substringAfterLast('/')
@@ -674,26 +734,28 @@ private fun Overview(sources: List<Source>, hints: List<Source>, last: Long, err
         }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
             if (hints.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy((-6).dp)) {
-                hints.take(3).forEach { Tile(it.displayName(), 38) }
+                hints.take(3).forEach { SourceIcon(it, 38) }
             }
             Column {
-                val stamp = if (last > 0) p.t("${date(last)} 开始", "Started ${date(last)}") else "—"
-                TextLine(p.t("全部检查", "Full check") + " · " + stamp, 12, Color.White.copy(alpha = .85f))
+                if (last > 0) TextLine(p.t("全部检查 · ${date(last)} 开始", "Full check · Started ${date(last)}"),
+                    12, Color.White.copy(alpha = .85f))
                 if (errors > 0) TextLine(p.t("$errors 个检查出错", "$errors check errors"), 12, Color.White)
             }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (sources.isNotEmpty()) HeroAction(p.t("全部更新", "Update all"), 4, true, batch)
             HeroAction(if (sources.isEmpty()) p.t("发现应用", "Find apps") else p.t("检查全部", "Check all"),
-                if (sources.isEmpty()) 1 else 11, true, if (sources.isEmpty()) discover else check)
-            if (sources.isNotEmpty()) HeroAction(p.t("下载已绑定更新", "Queue bound updates"), 4, false, batch)
+                if (sources.isEmpty()) 1 else 11, sources.isEmpty(), if (sources.isEmpty()) discover else check)
         }
+        if (sources.isNotEmpty()) TextLine(p.t("仅排队下载已绑定的候选版本，安装需逐个确认。",
+            "Queues bound candidates only. Confirm each install separately."), 12, Color.White.copy(alpha = .85f))
     }
 }
 
 @Composable
 private fun HeroAction(label: String, icon: Int, primary: Boolean, click: () -> Unit) {
     val ink = if (primary) Color(0xFF0C2B2D) else Color.White
-    Row(Modifier.press(click).background(Color.White.copy(alpha = if (primary) 1f else .16f), RoundedCornerShape(15.dp))
+    Row(Modifier.press(click).background(Color.White.copy(alpha = if (primary) 1f else .16f), RoundedCornerShape(24.dp))
         .heightIn(min = 48.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         StoreIcon(icon, ink, Modifier.size(18.dp))
@@ -702,26 +764,36 @@ private fun HeroAction(label: String, icon: Int, primary: Boolean, click: () -> 
 }
 
 @Composable
-private fun SubscriptionRow(source: Source, provider: String, home: Boolean, open: () -> Unit) {
+private fun SubscriptionRow(source: Source, provider: String, home: Boolean, local: Identity? = null,
+                            update: (() -> Unit)? = null, open: () -> Unit) {
     val p = colors.current
     val release = remember(source.release) { source.latest() }
     val name = source.displayName()
     Row(Modifier.fillMaxWidth().press(open, p.t("查看应用详情", "View app details")).panel().padding(13.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Tile(name)
+        SourceIcon(source)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             TextLine(name, 16, bold = true)
+            if (local != null && release != null) {
+                val next = release.versionName ?: release.tag
+                val useCodes = fdroidPackage(source.key) != null &&
+                    (release.versionName == null || local.name.isBlank() || local.name == next)
+                val oldLabel = if (useCodes) local.code.toString() else local.name.ifBlank { local.code.toString() }
+                TextLine("$oldLabel → ${if (useCodes) release.tag else next}", 14, p.tintInk, true)
+            }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 Box(Modifier.widthIn(max = 115.dp)) { Badge(provider) }
                 if (release?.preview == true) Chip("+β", Tone.Mute)
                 when {
                     source.error.isNotEmpty() -> TextLine(p.label(source.error), 12, p.danger)
-                    home -> Caption(p.t("发布线索", "Release hint") + " · ${release?.tag}")
+                    local != null -> Unit
+                    home -> release?.let { Caption(it.versionName ?: it.tag) }
                     else -> Caption(source.pkg.ifEmpty { release?.tag ?: p.t("尚无版本", "No release yet") })
                 }
             }
         }
-        if (home) Chip(p.t("详情 ›", "Details ›"))
+        if (local != null && update != null) Button(p.t("更新", "Update"), active = true, click = update)
+        else if (home) Chip(p.t("详情 ›", "Details ›"))
         else {
             Box(Modifier.widthIn(max = 100.dp)) {
                 when {

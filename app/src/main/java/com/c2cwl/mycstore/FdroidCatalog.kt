@@ -26,7 +26,8 @@ internal data class FdroidRepo(
 internal data class FdroidApp(
     val repo: FdroidRepo, val packageName: String, val name: String, val summary: String,
     val categories: List<String>, val versions: List<FdroidVersion>,
-    val webSite: String? = null, val issueTracker: String? = null
+    val webSite: String? = null, val issueTracker: String? = null,
+    val artwork: Artwork = Artwork(), val lastUpdated: Long? = null, val author: String? = null
 )
 internal data class FdroidVersion(
     val name: String, val code: Long, val size: Long, val sha256: String, val signers: List<String>,
@@ -138,10 +139,10 @@ internal object FdroidCatalog {
         if (entry.timestamp > System.currentTimeMillis() + FUTURE_SKEW) throw Problem("invalid")
         guardFdroidGeneration(entry, cached?.let { it.timestamp to it.indexHash })
         guardFdroidGeneration(entry, floor)
-        // Older projections omitted channels and SDK/link metadata. A delta cannot fill unchanged rows.
+        // Older projections omitted metadata such as artwork. A delta cannot fill unchanged rows.
         if (cached?.completeProjection == true && cached.timestamp == entry.timestamp) return IndexReport(cached.snapshot(repo), sameEntry = true)
 
-        val diff = cached?.takeIf { it.completeProjection }?.let { entry.diffs[it.timestamp] }?.takeIf { it.size < entry.index.size }
+        val diff = cached?.takeIf { it.completeProjection && !it.reduced }?.let { entry.diffs[it.timestamp] }?.takeIf { it.size < entry.index.size }
         val projection = if (cached != null && diff != null) {
             try {
                 val update = fetchProjection(repo, diff, directory, diff = true)
@@ -260,7 +261,9 @@ private fun readIndex(context: Context, repo: FdroidRepo): FdroidCachedIndex? {
 private fun writeIndex(file: AtomicFile, index: FdroidCachedIndex) = writeAtomic(file) { stream ->
     val out = stream.bufferedWriter(StandardCharsets.UTF_8)
     // Serialize one package at a time to avoid a second in-memory copy of the catalog.
-    out.write("{\"projectionVersion\":2,\"timestamp\":${index.timestamp},\"indexHash\":\"")
+    out.write("{\"projectionVersion\":$PROJECTION_VERSION,")
+    if (index.reduced) out.write("\"reduced\":1,")
+    out.write("\"timestamp\":${index.timestamp},\"indexHash\":\"")
     out.write(index.indexHash)
     out.write("\",\"packages\":{")
     val packages = index.projection.getJSONObject("packages")
@@ -290,24 +293,38 @@ private suspend fun fetchProjection(repo: FdroidRepo, ref: FdroidIndexRef, direc
     return try {
         fetch(repo, ref.path, file, ref, ref.size)
         currentCoroutineContext().ensureActive()
-        file.reader(StandardCharsets.UTF_8).use {
-            val projection = parseFdroidProjection(it, diff)
-            if (projection.getJSONObject("packages").length() != ref.packages) throw Problem("size")
-            projection
-        }
+        val projection = if (diff) parseFdroidProjection(file.reader(StandardCharsets.UTF_8), true)
+            else fullFdroidProjection { file.reader(StandardCharsets.UTF_8) }
+        if (projection.getJSONObject("packages").length() != ref.packages) throw Problem("size")
+        projection
     } finally { file.delete() }
 }
 
-private suspend fun fetch(repo: FdroidRepo, relative: String, target: File, ref: FdroidIndexRef?, max: Long) {
+internal suspend fun fetchArtwork(image: RepoImage, target: File) {
+    val repo = image.repo.copy(url = fdroidRepoUrl(image.repo.url))
+    try {
+        fetch(repo, image.path, target, null, image.kind.limit, image)
+    } catch (e: Problem) {
+        if (!image.legacyIcon || e.reason != "HTTP 404") throw e
+        fetch(repo, "icons/${image.path.substringAfterLast('/')}", target, null, image.kind.limit, image)
+    }
+}
+
+private suspend fun fetch(
+    repo: FdroidRepo, relative: String, target: File, ref: FdroidIndexRef?, max: Long, image: RepoImage? = null
+) {
+    fun safePath(path: String) = if (image == null) fdroidRelative(path) else imagePath(path)
+    val expectedSize = ref?.size ?: image?.size
+    val expectedHash = ref?.sha256 ?: image?.sha256
     val base = URI(repo.url + "/")
-    var current = base.resolve(fdroidRelative(relative))
+    var current = base.resolve(safePath(relative))
     val redirects = mutableSetOf<URI>()
     repeat(4) {
         if (!redirects.add(current) || current.scheme != "https" || current.rawUserInfo != null ||
             !current.host.equals(base.host, true) || current.port !in listOf(-1, 443) ||
             current.rawQuery != null || current.rawFragment != null ||
             !current.rawPath.startsWith(base.rawPath)) throw Problem("redirect")
-        fdroidRelative(current.rawPath.removePrefix(base.rawPath))
+        safePath(current.rawPath.removePrefix(base.rawPath))
         val conn = current.toURL().openConnection() as HttpURLConnection
         try {
             noCache(conn)
@@ -324,7 +341,7 @@ private suspend fun fetch(repo: FdroidRepo, relative: String, target: File, ref:
                 }
                 200 -> {
                     val length = conn.contentLengthLong
-                    if (length > max || (ref != null && length >= 0 && length != ref.size)) throw Problem("size")
+                    if (length > max || (expectedSize != null && length >= 0 && length != expectedSize)) throw Problem("size")
                     val encoding = conn.getHeaderField("Content-Encoding")
                     if (encoding != null && !encoding.equals("identity", true)) throw Problem("invalid")
                     conn.inputStream.use { input ->
@@ -341,8 +358,8 @@ private suspend fun fetch(repo: FdroidRepo, relative: String, target: File, ref:
                                 digest.update(buffer, 0, n)
                                 output.write(buffer, 0, n)
                             }
-                            if (saved == 0L || (ref != null && saved != ref.size)) throw Problem("size")
-                            if (ref != null && digest.digest().hex() != ref.sha256) throw Problem("hash")
+                            if (saved == 0L || (expectedSize != null && saved != expectedSize)) throw Problem("size")
+                            if (expectedHash != null && digest.digest().hex() != expectedHash) throw Problem("hash")
                         }
                     }
                     return
