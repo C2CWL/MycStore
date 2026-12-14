@@ -91,6 +91,11 @@ internal object StoreImages {
             }
         }
 
+    // Scanning must never fall through to a network image layer.
+    suspend fun installedIcon(context: Context, pkg: String): Bitmap? = withContext(Dispatchers.IO) {
+        slots.withPermit { safely { local(context, pkg, File(context.cacheDir, "store-images")) } }
+    }
+
     private fun archiveSource(key: String) =
         if (key.startsWith("F-Droid|") && fdroidPackage(key) != null) fdroidSourceKey("fdroid", key.address()) else key
 

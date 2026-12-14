@@ -202,18 +202,29 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
     internal fun selectFdroid(
         appEntry: FdroidApp, version: FdroidVersion? = null, download: Boolean = false,
         done: (String) -> Unit = {}
-    ) = action {
+    ) = action { selectFdroidEntry(appEntry, version, download, done) }
+
+    private suspend fun selectFdroidEntry(
+        appEntry: FdroidApp, version: FdroidVersion?, download: Boolean,
+        done: ((String) -> Unit)?, scanned: ScanRow? = null
+    ) {
         fdOperations.withLock {
             sourceSwitch.withLock {
                 val repo = FdroidCatalog.repos(app).firstOrNull { it == appEntry.repo } ?: throw Problem("repo_missing")
-                val entry = FdroidCatalog.cached(app, repo)?.apps?.firstOrNull { it.packageName == appEntry.packageName }
-                    ?: throw Problem("repo_app")
+                // The batch has just re-read this repository's validated cache once for all selected packages.
+                val entry = if (scanned != null) appEntry else
+                    FdroidCatalog.cached(app, repo)?.apps?.firstOrNull { it.packageName == appEntry.packageName }
+                        ?: throw Problem("repo_app")
                 val rows = dao.sources().filter { it.updatePackage() == entry.packageName }
                 val preferred = preferredSources(prefs.first())[entry.packageName]
                 val key = fdroidSourceKey(repo.id, entry.packageName)
                 val current = dao.source(key)
                 val policy = prefs.first().policyFor(key, current)
                 val local = installed(app, entry.packageName)
+                if (scanned != null) {
+                    if (rows.isNotEmpty()) throw Problem("busy")
+                    if (!scanned.similar && local?.signer != scanned.local.signer) throw Problem("signer")
+                }
                 val previous = rows.firstOrNull { it.key == preferred }
                 val previousIndexSigner = previous?.indexFile()?.signers.orEmpty()
                     .sorted().joinToString("\n")
@@ -250,9 +261,9 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
                     if (queued != null) withContext(NonCancellable) { dao.deleteTask(queued.id) }
                     throw e
                 }
-                message.value = if (queued == null) "source_selected" else "queued"
+                if (scanned == null) message.value = if (queued == null) "source_selected" else "queued"
                 if (queued != null) start(app, queued.id, replace = true)
-                withContext(Dispatchers.Main.immediate) { done(key) }
+                if (done != null) withContext(Dispatchers.Main.immediate) { done(key) }
             }
         }
     }
@@ -279,16 +290,56 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun subscribe(key: String, release: Release?) = action {
+        saveSubscription(key, release)
+        message.value = "saved"
+    }
+
+    private suspend fun saveSubscription(key: String, release: Release?, newOnly: Boolean = false) {
         sourceSwitch.withLock {
             LibraryDb.open(app).withTransaction {
                 val current = dao.source(key)
+                if (newOnly && (current != null || dao.source(sourceKey("GitHub", key.address(), true)) != null))
+                    throw Problem("busy")
                 val policy = prefs.first().policyFor(key, current)
                 dao.add(listOf(Source(key)))
                 if (current == null) app.settings.edit { it[prereleaseKey(key)] = policy.name }
                 dao.saveSelection(key, release?.takeIf { it.matchesPolicy(policy) })
             }
         }
-        message.value = "saved"
+    }
+
+    internal suspend fun subscribeScanned(
+        selected: List<ScanRow>, report: (ScanRow, String?) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        val wanted = selected.mapNotNull { it.candidate?.pkg }.toSet()
+        val catalogs = mutableMapOf<FdroidRepo, Result<ScanCatalog>>()
+        for (row in selected) {
+            ensureActive()
+            val error = try {
+                require(row.selectable)
+                val candidate = row.candidate
+                if (candidate == null) {
+                    val key = validateKey(requireNotNull(row.key))
+                    require(key.startsWith("GitHub|0|"))
+                    // A name guess cannot establish a package, APK variant or signer binding.
+                    withContext(NonCancellable) { saveSubscription(key, null, newOnly = true) }
+                } else {
+                    val catalog = catalogs.getOrPut(candidate.repo) {
+                        runCatching { FdroidCatalog.cachedForScan(app, candidate.repo, wanted) ?: throw Problem("repo_app") }
+                    }.getOrThrow()
+                    val entry = catalog.entries[candidate.pkg] ?: throw Problem("repo_app")
+                    ensureActive()
+                    // Finish both Room and the preferred-source write before honoring cancellation.
+                    withContext(NonCancellable) { selectFdroidEntry(entry, null, false, null, row) }
+                }
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e.reason()
+            }
+            withContext(NonCancellable + Dispatchers.Main.immediate) { report(row, error) }
+        }
     }
 
     fun remove(source: Source) = action {

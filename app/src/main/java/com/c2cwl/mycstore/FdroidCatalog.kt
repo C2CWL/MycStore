@@ -112,6 +112,14 @@ internal object FdroidCatalog {
         }
     }
 
+    suspend fun cachedForScan(context: Context, repo: FdroidRepo, wanted: Set<String>): ScanCatalog? =
+        withContext(Dispatchers.IO) {
+            mutex(repo).withLock {
+                requireKnown(context, repo)
+                readIndex(context, repo)?.scanCatalog(repo, wanted)
+            }
+        }
+
     suspend fun refresh(context: Context, repo: FdroidRepo): FdroidSnapshot = refreshReported(context, repo).snapshot
 
     suspend fun refreshReported(context: Context, repo: FdroidRepo): IndexReport = withContext(Dispatchers.IO) {

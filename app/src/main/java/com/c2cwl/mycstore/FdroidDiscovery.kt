@@ -245,7 +245,7 @@ internal fun CatalogSelection(
 }
 
 @Composable
-private fun RepositoryDialog(
+internal fun RepositoryDialog(
     state: FdroidUiState,
     sync: (FdroidRepo) -> Unit,
     add: (FdroidRepoInput) -> Unit,

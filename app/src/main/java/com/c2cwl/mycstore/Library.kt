@@ -94,6 +94,7 @@ fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consu
     }
     var homePackage by rememberSaveable { mutableStateOf("") }
     var adding by rememberSaveable { mutableStateOf(false) }
+    var scanning by rememberSaveable { mutableStateOf(false) }
     var search by rememberSaveable { mutableStateOf("") }
     var route by rememberSaveable(stateSaver = listSaver<StoreRoute, Any>(
         save = { listOf(it.tab, it.detailKey, it.origin) },
@@ -117,6 +118,7 @@ fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consu
     LaunchedEffect(request, loadedSources != null) {
         if (request == null) return@LaunchedEffect
         adding = false
+        scanning = false
         if (request.action == SHOW_DOWNLOADS) {
             downloadFilter = 0
             go(4)
@@ -163,6 +165,10 @@ fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consu
     }
     CompositionLocalProvider(colors provides p, catalogApps provides entries,
         inspectedPackages provides inspectedBySource, iconEpoch provides epoch) {
+        if (scanning) {
+            ScanScreen(model, catalog) { scanning = false }
+            return@CompositionLocalProvider
+        }
         if (route.tab == 0) CatalogSelection(model, catalog, homePackage, { homePackage = "" }, { key ->
             if (key in sourceByKey) route = route.openDetail(key) else pendingDetail = key
         }, { downloadFilter = 0; go(4) })
@@ -254,6 +260,18 @@ fun Library(model: StoreModel, shortcut: String?, request: Intent? = null, consu
                                                 StoreStat(sources.size, p.t("订阅", "Subscriptions"), 2, Modifier.weight(1f)) { search = ""; go(2) }
                                                 StoreStat(pending, p.t("未完成", "Pending"), 4, Modifier.weight(1f)) { downloadFilter = 1; go(4) }
                                                 StoreStat(tasks.count { it.state == "ready" }, p.t("已校验", "Verified"), 9, Modifier.weight(1f)) { downloadFilter = 2; go(4) }
+                                            }
+                                        }
+                                        item {
+                                            Row(Modifier.fillMaxWidth().press({ scanning = true }).panel(22, p.tint).padding(16.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                                StoreIcon(8, p.tintInk, Modifier.size(28.dp))
+                                                Column(Modifier.weight(1f)) {
+                                                    TextLine(p.t("扫描本机应用", "Scan installed apps"), 17, p.tintInk, true)
+                                                    Hint(p.t("离线查找更新来源，核对签名", "Find sources offline and compare signers"))
+                                                }
+                                                TextLine("›", 24, p.tintInk)
                                             }
                                         }
                                         if (recent.isNotEmpty()) item {
@@ -799,7 +817,17 @@ private fun SubscriptionRow(source: Source, provider: String, home: Boolean, loc
                 when {
                     source.error.isNotEmpty() -> Chip(p.t("出错", "Error"), Tone.Bad)
                     source.ignored == release?.tag -> Chip(p.label("ignored"), Tone.Mute)
-                    source.pkg.isEmpty() -> Chip(p.t("未绑定包名", "Unbound"), Tone.Mute)
+                    source.pkg.isEmpty() -> {
+                        val pkg = source.updatePackage()
+                        val context = LocalContext.current.applicationContext
+                        val present by produceState(false, pkg, iconEpoch.current) {
+                            value = pkg != null && withContext(Dispatchers.IO) {
+                                runCatching { installed(context, pkg) != null }.getOrDefault(false)
+                            }
+                        }
+                        if (present) Chip(p.t("已安装", "Installed"), Tone.Ok)
+                        else Chip(p.t("未绑定包名", "Unbound"), Tone.Mute)
+                    }
                 }
             }
             TextLine("›", 22, p.faint)
