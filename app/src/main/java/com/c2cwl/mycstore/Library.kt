@@ -22,8 +22,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -427,6 +425,7 @@ private fun DetailBar(back: () -> Unit) {
 
 @Composable
 private fun TaskCard(model: StoreModel, task: Transfer, source: Source, privileged: Boolean) {
+    val offline by offlineStatus.collectAsStateWithLifecycle()
     val p = colors.current
     val ctx = LocalContext.current
     val activity = LocalActivity.current
@@ -444,7 +443,8 @@ private fun TaskCard(model: StoreModel, task: Transfer, source: Source, privileg
                 Hint("${fdroidPackage(task.source) ?: task.source.address()} · ${task.tag}")
             }
             Box(Modifier.widthIn(max = 104.dp)) {
-                Chip(p.label(task.state), when (task.state) {
+                val waiting = offline == true && (task.state == "queued" || canExpediteDownload(task.state, task.error))
+                Chip(if (waiting) p.t("等待网络", "Waiting for network") else p.label(task.state), when (task.state) {
                     "failed" -> Tone.Bad
                     "ready" -> Tone.Ok
                     "paused", "retry" -> Tone.Warn
@@ -452,7 +452,7 @@ private fun TaskCard(model: StoreModel, task: Transfer, source: Source, privileg
                 })
             }
         }
-        if (task.error.isNotEmpty()) TextLine(p.label(task.error), 14, p.danger)
+        if (task.error.isNotEmpty() && !canExpediteDownload(task.state, task.error)) TextLine(p.label(task.error), 14, p.danger)
         if (task.state == "ready") {
             val status by produceState("", epoch, source, task) {
                 value = withContext(Dispatchers.IO) {
@@ -484,19 +484,28 @@ private fun TaskCard(model: StoreModel, task: Transfer, source: Source, privileg
                 }
             }
         } else {
-            Canvas(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp))
-                .semantics { progressBarRangeInfo = ProgressBarRangeInfo(percent / 100f, 0f..1f) }) {
-                drawRect(p.track)
-                val width = size.width * fraction.value.coerceIn(0f, 1f)
-                if (width > 0f) drawRoundRect(if (task.state == "paused") p.warn else p.accent, size = Size(width, size.height),
-                    cornerRadius = CornerRadius(size.height / 2))
+            val count = task.segmentCount.coerceIn(1, 8)
+            val parts = task.fractions.split(',').mapNotNull { it.toFloatOrNull() }
+            Row(Modifier.fillMaxWidth().height(8.dp)
+                .semantics { progressBarRangeInfo = ProgressBarRangeInfo(percent / 100f, 0f..1f) },
+                horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                repeat(count) { i ->
+                    val filled = parts.getOrNull(i) ?: if (count == 1) percent / 100f else 0f
+                    Box(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(4.dp)).background(p.surface2)) {
+                        Box(Modifier.fillMaxHeight().fillMaxWidth(filled.coerceIn(0f, 1f)).background(p.accent))
+                    }
+                }
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                if (asset.size > 0) {
-                    val total = android.text.format.Formatter.formatFileSize(ctx, asset.size)
-                    val received = android.text.format.Formatter.formatFileSize(ctx, (asset.size * (percent / 100.0)).toLong())
-                    Hint("≈ $received / $total · $percent%")
-                } else Hint("$percent%")
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                fun size(n: Long) = android.text.format.Formatter.formatShortFileSize(ctx, n)
+                val detail = buildString {
+                    if (task.total > 0) append("${size(task.received)} / ${size(task.total)} · ")
+                    append("$percent%")
+                    if (task.state == "running" && task.total > task.received) append(" · ${size(task.speed)}/s")
+                }
+                Box(Modifier.weight(1f)) { TextLine(detail, 12, p.muted) }
+                if (task.segmentCount > 0) TextLine(if (count == 1) p.t("单连接", "Single connection")
+                    else p.t("$count 段并行", "$count segments"), 12, p.tintInk, true)
             }
         }
         if (!busy) {

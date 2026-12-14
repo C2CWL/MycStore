@@ -24,6 +24,7 @@ class TransferPayloadTest {
         private val length: Long,
         private val tag: String? = null,
         private val range: String? = null,
+        private val modified: String? = null,
         private val body: () -> InputStream = { ByteArrayInputStream(byteArrayOf()) }
     ) : HttpURLConnection(URI("https://example.org/file").toURL()) {
         var closed = false
@@ -31,6 +32,7 @@ class TransferPayloadTest {
         override fun getContentLengthLong() = length
         override fun getHeaderField(name: String) = when (name) {
             "ETag" -> tag
+            "Last-Modified" -> modified
             "Content-Range" -> range
             else -> null
         }
@@ -100,6 +102,23 @@ class TransferPayloadTest {
             }
             assertEquals(listOf(0, 100), progress)
             assertEquals("fresh!", target.readText())
+        }
+    }
+
+    @Test fun lastModifiedMustMatchBeforeAppending() = runBlocking {
+        for (current in listOf("old", "new")) {
+            target.delete()
+            partial.writeText("abc")
+            metadata.writeText("6\n\nold")
+            val offsets = mutableListOf<Long>()
+            transferPayload(partial, metadata, target, asset, {}) { offset, validator ->
+                offsets += offset
+                assertEquals("", validator)
+                if (offset > 0) Response(206, 3, range = "bytes 3-5/6", modified = current) { "def".byteInputStream() }
+                else Response(200, 6) { "fresh!".byteInputStream() }
+            }
+            assertEquals(if (current == "old") listOf(3L) else listOf(3L, 0L), offsets)
+            assertEquals(if (current == "old") "abcdef" else "fresh!", target.readText())
         }
     }
 

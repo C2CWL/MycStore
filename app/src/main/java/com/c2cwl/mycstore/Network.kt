@@ -94,6 +94,7 @@ class Network(private val context: Context) {
                     if (token.isNotEmpty()) conn.setRequestProperty("Authorization", "Bearer $token")
                 }
                 val status = conn.responseCode
+                if (binary && status == -1) throw Temporary("network")
                 if (auth) {
                     val left = conn.getHeaderField("X-RateLimit-Remaining")?.toIntOrNull()
                     val reset = conn.getHeaderField("X-RateLimit-Reset")?.toLongOrNull()?.times(1000) ?: 0L

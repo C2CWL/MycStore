@@ -12,6 +12,24 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], manifest = Config.NONE)
 class LibraryDbTest {
+    @Test fun migrationKeepsExistingTransfersAndDefaultsProgress() {
+        val app = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(app, LibraryDb::class.java).allowMainThreadQueries().build()
+        try {
+            val sql = db.openHelper.writableDatabase
+            sql.execSQL("ALTER TABLE Transfer RENAME TO LatestTransfer")
+            sql.execSQL("CREATE TABLE Transfer (id TEXT PRIMARY KEY, percent INTEGER NOT NULL)")
+            sql.execSQL("INSERT INTO Transfer VALUES ('paused', 38)")
+            LibraryDb.downloadUpgrade.migrate(sql)
+            sql.query("SELECT percent,segmentCount,received,total,speed,fractions FROM Transfer WHERE id='paused'").use {
+                assertTrue(it.moveToFirst())
+                assertEquals(38, it.getInt(0))
+                for (i in 1..4) assertEquals(0L, it.getLong(i))
+                assertEquals("", it.getString(5))
+            }
+        } finally { db.close() }
+    }
+
     @Test fun legacyReplayPreservesTrustAndIgnore() = runBlocking {
         val app = RuntimeEnvironment.getApplication()
         val db = Room.inMemoryDatabaseBuilder(app, LibraryDb::class.java).allowMainThreadQueries().build()
@@ -55,10 +73,17 @@ class LibraryDbTest {
             dao.save(key, release)
             val task = Transfer(source = key, tag = release.tag, file = file.json().toString())
             assertTrue(dao.enqueue(task))
-            assertEquals(1, dao.claim(task.id, now()))
-            assertEquals(1, dao.progress(task.id, "running", 50, "", now()))
+            assertEquals(1, dao.claim(task.id, now(), 2))
+            assertEquals(1, dao.report(task.id, 21, 42, 1234, "1.0,0.0", 2, 50))
+            assertEquals(1234L, dao.task(task.id)!!.speed)
             assertEquals(1, dao.pause(task.id, now()))
             assertEquals("paused", dao.task(task.id)?.state)
+            assertEquals(0, dao.report(task.id, 42, 42, 0, "1.0,1.0", 2, 100))
+            val paused = dao.task(task.id)!!
+            assertEquals(2, paused.segmentCount)
+            assertEquals(21L, paused.received)
+            assertEquals(42L, paused.total)
+            assertEquals("1.0,0.0", paused.fractions)
             assertEquals(50, dao.task(task.id)?.percent)
             assertEquals(0, dao.claim(task.id, now()))
             assertEquals(0, dao.progress(task.id, "retry", 60, "network", now()))
@@ -68,7 +93,8 @@ class LibraryDbTest {
             assertEquals("queued", dao.task(task.id)?.state)
             assertEquals(50, dao.task(task.id)?.percent)
             assertFalse(dao.retry(task.id, now()))
-            assertEquals(1, dao.claim(task.id, now()))
+            assertEquals(1, dao.claim(task.id, now(), paused.segmentCount))
+            assertEquals(2, dao.task(task.id)!!.segmentCount)
             assertEquals(1, dao.finish(task.id, "pkg", "v1", 1, "signer", "hash", now()))
         } finally { db.close() }
     }

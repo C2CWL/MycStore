@@ -110,6 +110,26 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
             }
         }
 
+        SettingsGroup(p.t("下载", "Downloads")) {
+            SettingsContent {
+                SettingTitle(13, p.t("每个文件的连接数", "Connections per file"))
+                val limits = listOf(0, 1, 2, 4, 8)
+                Segments(listOf(p.t("自动", "Auto"), "1", "2", "4", "8"),
+                    limits.indexOf(prefs[fileConnections] ?: 0).coerceAtLeast(0)) {
+                    model.setting(fileConnections, limits[it])
+                }
+                Hint(p.t("按文件大小自动分段，所选数字为上限。", "File size determines the number of segments, up to the selected limit."))
+            }
+            SettingsDivider()
+            SettingsContent {
+                SettingTitle(16, p.t("同时下载", "Simultaneous downloads"))
+                Segments(listOf("1", "2", "3", "4"), (prefs[simultaneousDownloads] ?: 2).coerceIn(1, 4) - 1) {
+                    model.setting(simultaneousDownloads, it + 1)
+                }
+                Hint(p.t("新任务生效，所有下载共用最多 12 条连接。", "Applies to new downloads. All downloads share up to 12 connections."))
+            }
+        }
+
         SettingsGroup(p.t("来源凭据", "Source credentials")) {
             GitHubSettings(model, prefs, vault.first)
             SettingsDivider()
