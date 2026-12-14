@@ -10,6 +10,8 @@ import kotlinx.coroutines.flow.Flow
 import java.util.UUID
 
 val Context.settings by preferencesDataStore("preferences")
+val fileConnections = intPreferencesKey("file_connections")
+val simultaneousDownloads = intPreferencesKey("simultaneous_downloads")
 val automatic = booleanPreferencesKey("automatic")
 val theme = intPreferencesKey("theme")
 val language = intPreferencesKey("language")
@@ -44,7 +46,12 @@ data class Transfer(
     val source: String, val tag: String, val file: String,
     val state: String = "queued", val percent: Int = 0, val error: String = "",
     val pkg: String = "", val version: String = "", val code: Long = 0,
-    val signer: String = "", val sha: String = "", val changed: Long = now()
+    val signer: String = "", val sha: String = "", val changed: Long = now(),
+    @ColumnInfo(defaultValue = "0") val segmentCount: Int = 0,
+    @ColumnInfo(defaultValue = "0") val received: Long = 0,
+    @ColumnInfo(defaultValue = "0") val total: Long = 0,
+    @ColumnInfo(defaultValue = "0") val speed: Long = 0,
+    @ColumnInfo(defaultValue = "''") val fractions: String = ""
 )
 
 fun now() = System.currentTimeMillis()
@@ -99,8 +106,10 @@ abstract class Records {
         insert(task)
         return true
     }
-    @Query("UPDATE Transfer SET state='running', error='', changed=MAX(:time,changed+1) WHERE id=:id AND state IN ('queued','running','retry')")
-    abstract suspend fun claim(id: String, time: Long): Int
+    @Query("UPDATE Transfer SET state='running', segmentCount=:count, speed=0, error='', changed=MAX(:time,changed+1) WHERE id=:id AND state IN ('queued','running','retry')")
+    abstract suspend fun claim(id: String, time: Long, count: Int = 1): Int
+    @Query("UPDATE Transfer SET received=:received, total=:total, speed=:speed, fractions=:fractions, segmentCount=:count, percent=:percent WHERE id=:id AND state='running'")
+    abstract suspend fun report(id: String, received: Long, total: Long, speed: Long, fractions: String, count: Int, percent: Int): Int
     @Query("UPDATE Transfer SET state='paused', error='', changed=MAX(:time,changed+1) WHERE id=:id AND state IN ('queued','running','retry')")
     abstract suspend fun pause(id: String, time: Long): Int
     @Query("UPDATE Transfer SET state='paused', error='', changed=MAX(:time,changed+1) WHERE id=:id AND state='running' AND changed=:started")
@@ -123,7 +132,7 @@ abstract class Records {
     abstract suspend fun requeue(id: String, time: Long): Int
 }
 
-@Database(entities = [Source::class, Revision::class, Transfer::class], version = 2, exportSchema = false)
+@Database(entities = [Source::class, Revision::class, Transfer::class], version = 3, exportSchema = false)
 abstract class LibraryDb : RoomDatabase() {
     abstract fun records(): Records
     companion object {
@@ -134,10 +143,17 @@ abstract class LibraryDb : RoomDatabase() {
                 db.execSQL("ALTER TABLE Source ADD COLUMN verifiedCode INTEGER NOT NULL DEFAULT -1")
             }
         }
+        val downloadUpgrade = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                for (column in listOf("segmentCount", "received", "total", "speed"))
+                    db.execSQL("ALTER TABLE Transfer ADD COLUMN $column INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE Transfer ADD COLUMN fractions TEXT NOT NULL DEFAULT ''")
+            }
+        }
         @Volatile private var db: LibraryDb? = null
         fun open(context: Context): LibraryDb = db ?: synchronized(this) {
             db ?: Room.databaseBuilder(context.applicationContext, LibraryDb::class.java, "library.db")
-                .addMigrations(upgrade).build().also { db = it }
+                .addMigrations(upgrade, downloadUpgrade).build().also { db = it }
         }
     }
 }

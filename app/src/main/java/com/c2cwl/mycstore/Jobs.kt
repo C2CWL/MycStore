@@ -31,10 +31,39 @@ fun checkLater(context: Context, key: String) {
     context.manager().enqueueUniqueWork(workName(key), ExistingWorkPolicy.KEEP, request)
 }
 
+private const val DELAY_TAG = "network-delay-"
+
+private fun fetchRequest(id: String, attempts: Int = 0, delaySeconds: Long = 0, workId: java.util.UUID? = null) =
+    OneTimeWorkRequestBuilder<Fetch>().setConstraints(online)
+        .apply {
+            if (workId != null) setId(workId)
+            if (delaySeconds > 0) addTag("$DELAY_TAG$attempts")
+        }
+        .setInputData(workDataOf("id" to id, "attempts" to attempts))
+        .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
+        .setInitialDelay(delaySeconds, TimeUnit.SECONDS).build()
+
+// Only edit the delayed successor by UUID. A concurrent pause, manual replacement
+// or claim cannot be undone by this update. CONNECTED still gates execution.
+internal suspend fun expediteDownloads(context: Context) {
+    val dao = context.records()
+    val manager = context.manager()
+    for (task in dao.tasks()) {
+        if (!canExpediteDownload(task.state, task.error)) continue
+        for (work in manager.getWorkInfosForUniqueWork(task.id).get()) {
+            if (work.state != WorkInfo.State.ENQUEUED && work.state != WorkInfo.State.BLOCKED) continue
+            if (work.runAttemptCount != 0) continue
+            val attempts = work.tags.firstOrNull { it.startsWith(DELAY_TAG) }
+                ?.removePrefix(DELAY_TAG)?.toIntOrNull() ?: continue
+            val current = dao.task(task.id) ?: continue
+            if (canExpediteDownload(current.state, current.error))
+                manager.updateWork(fetchRequest(task.id, attempts, workId = work.id)).get()
+        }
+    }
+}
+
 fun start(context: Context, id: String, replace: Boolean = false) {
-    val request = OneTimeWorkRequestBuilder<Fetch>().setConstraints(online)
-        .setInputData(workDataOf("id" to id))
-        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 2, TimeUnit.MINUTES).build()
+    val request = fetchRequest(id)
     context.manager().enqueueUniqueWork(id, if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP, request)
 }
 
@@ -119,27 +148,55 @@ private class PausedTransfer : Exception()
 class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val id = inputData.getString("id") ?: return@withContext Result.failure()
-        transferLock(id).withLock { fetch(id) }
+        transferLock(id).withLock {
+            try {
+                fetch(id)
+            } catch (e: CancellationException) {
+                // Losing CONNECTED can stop the worker without an IOException.
+                withContext(NonCancellable) {
+                    val dao = applicationContext.records()
+                    val task = dao.task(id)
+                    if (task?.state == "running") dao.progress(id, "retry", task.percent, "", now())
+                }
+                throw e
+            }
+        }
     }
 
     private suspend fun fetch(id: String): Result {
         val ctx = applicationContext
         val dao = ctx.records()
         val task = dao.task(id) ?: return Result.success()
+        return withDownloadSlots(ctx, task) { slots -> fetch(task, slots) }
+    }
+
+    private suspend fun fetch(task: Transfer, slots: DownloadSlots): Result {
+        val id = task.id
+        val ctx = applicationContext
+        val dao = ctx.records()
         var percent = task.percent
         suspend fun update(state: String, error: String = "") = dao.progress(id, state, percent, error, now()) > 0
-        if (dao.claim(id, now()) == 0) return Result.success()
+        val history = task.retryFile(ctx)
+        // Manual resume/retry returns the row to queued. Reset under the transfer lock.
+        if (task.state == "queued") history.clear()
+        if (dao.claim(id, now(), slots.count) == 0) return Result.success()
         val started = dao.task(id)?.takeIf { it.state == "running" } ?: return Result.success()
+        val generation = networkGeneration.get()
+        val baseline = history.begin(task.savedPayload(ctx), now())
         val progressNotice = try {
             DownloadNotice.create(ctx, started, this.id)
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { null }
         return try {
             if (fdroidPackage(task.source) != null && !validSignedAsset(task.asset())) throw Problem("repo_update_first")
-            download(ctx, task, { total -> progressNotice?.update(0, total, preparing = true) },
-                { received, total -> progressNotice?.update(received, total) }) {
-                percent = it
-                if (!update("running")) throw PausedTransfer()
+            val speed = DownloadSpeed()
+            download(ctx, task, slots.count, { total -> progressNotice?.update(0, total, preparing = true) }) { received, total, fractions ->
+                if (fractions.size == 1) slots.single()
+                percent = if (total > 0) (received * 100 / total).toInt() else 0
+                val rate = speed.sample(System.nanoTime() / 1_000_000, received)
+                if (dao.report(id, received, total, rate, fractions.joinToString(","), fractions.size, percent) == 0)
+                    throw PausedTransfer()
+                progressNotice?.update(received, total)
             }
             currentCoroutineContext().ensureActive()
             progressNotice?.verifying()
@@ -147,6 +204,7 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
             if (source.ignored == task.tag) throw Problem("ignored")
             val (info, sha) = inspect(ctx, task, source)
             if (dao.finish(id, info.pkg, info.name, info.code, info.signer, sha, now()) > 0) {
+                history.clear()
                 dao.inspected(task.source, task.tag, info.code, info.pkg)
                 if (source.pkg.isNotEmpty()) dao.verified(task.source, task.file, task.tag, info.code)
                 notice(ctx, id, "✓ ${info.pkg} · ${info.name}")
@@ -155,13 +213,35 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
         } catch (_: PausedTransfer) { Result.success() }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) {
-            val retry = retryable(e, runAttemptCount)
+            currentCoroutineContext().ensureActive()
+            val time = now()
+            val state = if (downloadNetworkError(e)) {
+                baseline.failedAttempt(task.savedPayload(ctx).sumOf { it.length() }, time).also(history::save)
+            } else baseline
+            // Carry the old retry budget across fresh requests, including pre-upgrade chains.
+            val previous = inputData.getInt("attempts", if (inputData.getBoolean("continued", false)) 30 else 0)
+            val attempt = previous + runAttemptCount
+            val retry = state.shouldRetry(e, attempt)
             if (e is Problem && e.reason != "space") {
                 percent = 0
+                dao.report(id, 0, 0, 0, "", slots.count, 0)
                 task.cleanup(ctx)
             }
             if (!update(if (retry) "retry" else "failed", e.reason())) Result.success()
-            else if (retry) Result.retry() else Result.failure()
+            else if (!retry) Result.failure()
+            else if (!downloadNetworkError(e)) Result.retry()
+            else {
+                // A fresh request has no WorkManager retry backoff. Its initial
+                // delay can be removed on connectivity changes without restarting Fetch.
+                val delay = if (ctx.downloadOffline() == true || generation != networkGeneration.get()) 0L
+                    else networkRetryDelaySeconds(state.stalls)
+                try {
+                    ctx.manager().enqueueUniqueWork(id, ExistingWorkPolicy.APPEND,
+                        fetchRequest(id, (attempt + 1).coerceAtMost(5), delay)).result.get()
+                    Result.success()
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { Result.retry() }
+            }
         } finally {
             progressNotice?.close()
             withContext(NonCancellable) { if (dao.task(id) == null) task.cleanup(ctx) }

@@ -47,11 +47,10 @@ fun canAppend(status: Int, offset: Long, size: Long, range: String?, previous: S
         (!strong(previous) || previous == current)
 
 suspend fun stream(input: InputStream, output: OutputStream, offset: Long, size: Long,
-                   bytes: (Long) -> Unit = {}, progress: suspend (Int) -> Unit) {
+                   bytes: suspend (Long) -> Unit = {}, progress: suspend (Int) -> Unit) {
     if (size !in 1..MAX_BYTES || offset !in 0 until size) throw Problem("size")
     val buffer = ByteArray(65536)
     var total = offset
-    var last = (offset * 100 / size).toInt()
     var lastUpdate = System.nanoTime()
     while (true) {
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -62,10 +61,9 @@ suspend fun stream(input: InputStream, output: OutputStream, offset: Long, size:
         output.write(buffer, 0, n)
         val percent = (total * 100 / size).toInt()
         val time = System.nanoTime()
-        if (percent != last || time - lastUpdate >= 1_000_000_000L) {
+        if (total == size || time - lastUpdate >= 400_000_000L) {
             progress(percent)
             bytes(total)
-            last = percent
             lastUpdate = time
         }
     }
