@@ -21,6 +21,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.flow.collectLatest
 
 internal val catalogApps = compositionLocalOf<Map<String, FdroidApp>> { emptyMap() }
 internal val inspectedPackages = compositionLocalOf<Map<String, String>> { emptyMap() }
@@ -29,21 +30,23 @@ internal val iconEpoch = compositionLocalOf { 0 }
 @Composable
 internal fun SourceIcon(source: Source, side: Int = 48, app: FdroidApp? = catalogApps.current[source.key]) {
     val pkg = source.updatePackage() ?: inspectedPackages.current[source.key]
-    AppIcon(app?.name ?: source.fallbackName(), pkg, app?.artwork?.icon, side)
+    AppIcon(app?.name ?: source.fallbackName(), pkg, source, app, side)
 }
 
 @Composable
 internal fun CatalogIcon(app: FdroidApp, side: Int = 56) {
-    AppIcon(app.name, app.packageName, app.artwork.icon, side)
+    AppIcon(app.name, app.packageName, Source(fdroidSourceKey(app.repo.id, app.packageName)), app, side)
 }
 
 @Composable
-private fun AppIcon(name: String, pkg: String?, image: RepoImage?, side: Int) {
+private fun AppIcon(name: String, pkg: String?, source: Source, app: FdroidApp?, side: Int) {
     val context = LocalContext.current.applicationContext
     val epoch = iconEpoch.current
-    key(image, pkg) {
-        val bitmap by produceState<Bitmap?>(null, epoch) {
-            if (image != null || pkg != null) value = StoreImages.load(context, image, pkg)
+    key(source.key, source.signer, pkg, app?.artwork?.icon, app?.versions?.firstOrNull()?.signers) {
+        val bitmap by produceState<Bitmap?>(null, epoch, source.release) {
+            StoreImages.iconUpdates(source.key).collectLatest {
+                value = StoreImages.icon(context, source, pkg, app)
+            }
         }
         val loaded = bitmap
         if (loaded == null) Tile(name, side, seed = pkg ?: name)
@@ -95,7 +98,7 @@ private fun Screenshot(image: RepoImage, index: Int, full: Boolean, modifier: Mo
         var retry by remember { mutableIntStateOf(0) }
         val bitmap by produceState<Bitmap?>(null, retry) {
             failed = false
-            value = StoreImages.load(context, image, null, full)
+            value = StoreImages.load(context, image, full)
             failed = value == null
         }
         val loaded = bitmap

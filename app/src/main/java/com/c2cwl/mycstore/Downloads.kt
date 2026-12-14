@@ -88,6 +88,7 @@ fun inspect(context: Context, task: Transfer, source: Source): Pair<Identity, St
     if (task.sha.isNotEmpty() && task.sha != sha) throw Problem("hash")
     val info = context.packageManager.getPackageArchiveInfo(file.path, flags())?.identity() ?: throw Problem("invalid")
     checkIdentity(source, task.tag, asset, info, installed(context, info.pkg))
+    if (task.state != "ready") runCatching { StoreImages.extract(context.applicationContext, task.source, file, info, sha) }
     return info to sha
 }
 
