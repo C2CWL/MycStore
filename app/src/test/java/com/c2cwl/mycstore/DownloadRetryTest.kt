@@ -17,19 +17,19 @@ class DownloadRetryTest {
             state = state.failedAttempt(state.bytes + 1, time)
             assertEquals(0, state.stalls)
             assertEquals(time, state.progressAt)
-            assertTrue(state.shouldRetry(offline, attempt, time))
+            assertTrue(state.shouldRetry(offline, attempt))
             state = state.failedAttempt(state.bytes, time + 1)
-            assertTrue(state.shouldRetry(Temporary("network"), attempt, time + 1))
+            assertTrue(state.shouldRetry(Temporary("network"), attempt))
         }
     }
 
-    @Test fun tenthStalledAttemptStopsAcrossRestarts() {
+    @Test fun stallsSaturateWithoutStoppingAcrossRestarts() {
         val file = temp.newFile("task.retry")
         RetryFile(file).save(DownloadRetry(123, 1))
-        for (attempt in 1..10) {
+        for (attempt in 1..100) {
             val state = requireNotNull(RetryFile(file).read()).failedAttempt(123, 100L * attempt)
-            assertEquals(attempt, state.stalls)
-            assertEquals(attempt < 10, state.shouldRetry(offline, attempt, 100L * attempt))
+            assertEquals(minOf(attempt, 30), state.stalls)
+            assertTrue(state.shouldRetry(offline, attempt))
             RetryFile(file).save(state)
         }
         RetryFile(file).clear()
@@ -47,10 +47,24 @@ class DownloadRetryTest {
         assertEquals(DownloadRetry(4, written), history.read())
     }
 
-    @Test fun thirtyMinutesWithoutProgressStopsEvenBeforeTenFailures() {
-        val state = DownloadRetry(10, 200).failedAttempt(10, 300)
-        assertTrue(state.shouldRetry(offline, 1, 1_800_199))
-        assertFalse(state.shouldRetry(offline, 1, 1_800_200))
+    @Test fun elapsedTimeAndAttemptsNeverExhaustNetworkRetries() {
+        val state = DownloadRetry(10, 1, 30).failedAttempt(10, Long.MAX_VALUE)
+        assertTrue(state.shouldRetry(offline, Int.MAX_VALUE))
+        assertTrue(state.shouldRetry(Temporary("network"), Int.MAX_VALUE))
+        assertEquals(10L, networkRetryDelaySeconds(0))
+        assertEquals(290L, networkRetryDelaySeconds(29))
+        assertEquals(300L, networkRetryDelaySeconds(state.stalls))
+        assertEquals(300L, networkRetryDelaySeconds(Int.MAX_VALUE))
+    }
+
+    @Test fun onlyNetworkRetriesCanBeExpedited() {
+        assertTrue(canExpediteDownload("retry", "network"))
+        assertTrue(canExpediteDownload("retry", ""))
+        assertFalse(canExpediteDownload("retry", "limit"))
+        for (state in listOf("paused", "queued", "running", "failed", "ready")) {
+            assertFalse(canExpediteDownload(state, "network"))
+            assertFalse(canExpediteDownload(state, ""))
+        }
     }
 
     @Test fun segmentBackoffIsBoundedAndResetsOnNewBytes() {
@@ -71,11 +85,11 @@ class DownloadRetryTest {
         val state = DownloadRetry(0, 1, 10)
         val limit = Temporary("limit")
         assertFalse(downloadNetworkError(limit))
-        assertTrue(state.shouldRetry(limit, 4, 2_000_000))
-        assertFalse(state.shouldRetry(limit, 5, 2_000_000))
+        assertTrue(state.shouldRetry(limit, 4))
+        assertFalse(state.shouldRetry(limit, 5))
         for (error in listOf(Problem("space"), Problem("hash"), IllegalStateException())) {
             assertFalse(downloadNetworkError(error))
-            assertFalse(DownloadRetry(0, 1).shouldRetry(error, 0, 1))
+            assertFalse(DownloadRetry(0, 1).shouldRetry(error, 0))
         }
     }
 }

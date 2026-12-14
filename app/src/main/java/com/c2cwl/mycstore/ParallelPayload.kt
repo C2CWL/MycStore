@@ -123,7 +123,7 @@ internal suspend fun parallelPayload(
                                     while (remaining > 0) {
                                         currentCoroutineContext().ensureActive()
                                         val count = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
-                                        if (count < 0) throw RangeUnavailable()
+                                        if (count < 0) throw IOException("incomplete segment")
                                         if (count == 0) continue
                                         // A complete part on disk must already have passed the EOF check.
                                         if (remaining == count.toLong() && input.read() != -1) throw RangeUnavailable()

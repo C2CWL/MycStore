@@ -425,6 +425,7 @@ private fun DetailBar(back: () -> Unit) {
 
 @Composable
 private fun TaskCard(model: StoreModel, task: Transfer, source: Source, privileged: Boolean) {
+    val offline by offlineStatus.collectAsStateWithLifecycle()
     val p = colors.current
     val ctx = LocalContext.current
     val activity = LocalActivity.current
@@ -442,7 +443,8 @@ private fun TaskCard(model: StoreModel, task: Transfer, source: Source, privileg
                 Hint("${fdroidPackage(task.source) ?: task.source.address()} · ${task.tag}")
             }
             Box(Modifier.widthIn(max = 104.dp)) {
-                Chip(p.label(task.state), when (task.state) {
+                val waiting = offline == true && (task.state == "queued" || canExpediteDownload(task.state, task.error))
+                Chip(if (waiting) p.t("等待网络", "Waiting for network") else p.label(task.state), when (task.state) {
                     "failed" -> Tone.Bad
                     "ready" -> Tone.Ok
                     "paused", "retry" -> Tone.Warn
@@ -450,7 +452,7 @@ private fun TaskCard(model: StoreModel, task: Transfer, source: Source, privileg
                 })
             }
         }
-        if (task.error.isNotEmpty()) TextLine(p.label(task.error), 14, p.danger)
+        if (task.error.isNotEmpty() && !canExpediteDownload(task.state, task.error)) TextLine(p.label(task.error), 14, p.danger)
         if (task.state == "ready") {
             val status by produceState("", epoch, source, task) {
                 value = withContext(Dispatchers.IO) {

@@ -31,11 +31,36 @@ fun checkLater(context: Context, key: String) {
     context.manager().enqueueUniqueWork(workName(key), ExistingWorkPolicy.KEEP, request)
 }
 
-private fun fetchRequest(id: String, continued: Boolean = false) =
+private const val DELAY_TAG = "network-delay-"
+
+private fun fetchRequest(id: String, attempts: Int = 0, delaySeconds: Long = 0, workId: java.util.UUID? = null) =
     OneTimeWorkRequestBuilder<Fetch>().setConstraints(online)
-        .setInputData(workDataOf("id" to id, "continued" to continued))
+        .apply {
+            if (workId != null) setId(workId)
+            if (delaySeconds > 0) addTag("$DELAY_TAG$attempts")
+        }
+        .setInputData(workDataOf("id" to id, "attempts" to attempts))
         .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
-        .setInitialDelay(if (continued) 300L else 0L, TimeUnit.SECONDS).build()
+        .setInitialDelay(delaySeconds, TimeUnit.SECONDS).build()
+
+// Only edit the delayed successor by UUID. A concurrent pause, manual replacement
+// or claim cannot be undone by this update. CONNECTED still gates execution.
+internal suspend fun expediteDownloads(context: Context) {
+    val dao = context.records()
+    val manager = context.manager()
+    for (task in dao.tasks()) {
+        if (!canExpediteDownload(task.state, task.error)) continue
+        for (work in manager.getWorkInfosForUniqueWork(task.id).get()) {
+            if (work.state != WorkInfo.State.ENQUEUED && work.state != WorkInfo.State.BLOCKED) continue
+            if (work.runAttemptCount != 0) continue
+            val attempts = work.tags.firstOrNull { it.startsWith(DELAY_TAG) }
+                ?.removePrefix(DELAY_TAG)?.toIntOrNull() ?: continue
+            val current = dao.task(task.id) ?: continue
+            if (canExpediteDownload(current.state, current.error))
+                manager.updateWork(fetchRequest(task.id, attempts, workId = work.id)).get()
+        }
+    }
+}
 
 fun start(context: Context, id: String, replace: Boolean = false) {
     val request = fetchRequest(id)
@@ -156,6 +181,7 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
         if (task.state == "queued") history.clear()
         if (dao.claim(id, now(), slots.count) == 0) return Result.success()
         val started = dao.task(id)?.takeIf { it.state == "running" } ?: return Result.success()
+        val generation = networkGeneration.get()
         val baseline = history.begin(task.savedPayload(ctx), now())
         val progressNotice = try {
             DownloadNotice.create(ctx, started, this.id)
@@ -192,8 +218,10 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
             val state = if (downloadNetworkError(e)) {
                 baseline.failedAttempt(task.savedPayload(ctx).sumOf { it.length() }, time).also(history::save)
             } else baseline
-            val attempt = if (inputData.getBoolean("continued", false)) 30 else runAttemptCount
-            val retry = state.shouldRetry(e, attempt, time)
+            // Carry the old retry budget across fresh requests, including pre-upgrade chains.
+            val previous = inputData.getInt("attempts", if (inputData.getBoolean("continued", false)) 30 else 0)
+            val attempt = previous + runAttemptCount
+            val retry = state.shouldRetry(e, attempt)
             if (e is Problem && e.reason != "space") {
                 percent = 0
                 dao.report(id, 0, 0, 0, "", slots.count, 0)
@@ -201,13 +229,15 @@ class Fetch(context: Context, params: WorkerParameters) : CoroutineWorker(contex
             }
             if (!update(if (retry) "retry" else "failed", e.reason())) Result.success()
             else if (!retry) Result.failure()
-            else if (runAttemptCount < 30) Result.retry()
+            else if (!downloadNetworkError(e)) Result.retry()
             else {
-                // WorkManager has no per-request backoff ceiling. Continue the unique
-                // chain before the next linear delay would exceed five minutes.
+                // A fresh request has no WorkManager retry backoff. Its initial
+                // delay can be removed on connectivity changes without restarting Fetch.
+                val delay = if (ctx.downloadOffline() == true || generation != networkGeneration.get()) 0L
+                    else networkRetryDelaySeconds(state.stalls)
                 try {
                     ctx.manager().enqueueUniqueWork(id, ExistingWorkPolicy.APPEND,
-                        fetchRequest(id, continued = true)).result.get()
+                        fetchRequest(id, (attempt + 1).coerceAtMost(5), delay)).result.get()
                     Result.success()
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { Result.retry() }

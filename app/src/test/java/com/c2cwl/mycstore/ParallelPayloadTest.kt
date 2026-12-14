@@ -159,8 +159,19 @@ class ParallelPayloadTest {
         assertEquals(listOf(1f), finalFractions)
     }
 
+    @Test fun earlyEofResumesWithoutDiscardingSegments() = runBlocking {
+        val starts = Collections.synchronizedList(mutableListOf<Long>())
+        assertTrue(parallelPayload(dir, target, total, {}) { first, last, _ ->
+            if (last > 0) starts += first
+            if (first == 0L && last > 0) response(first, last, limit = 123)
+            else response(first, last)
+        })
+        assertEquals(listOf(0L, 123L, total / 2), starts.sorted())
+        assertEquals(total, target.length())
+    }
+
     @Test fun incompatibleRepliesDiscardEveryPart() = runBlocking {
-        for (fault in listOf("ignored", "416", "start", "end", "total", "short", "long", "weak", "modified")) {
+        for (fault in listOf("ignored", "416", "start", "end", "total", "long", "weak", "modified")) {
             assertFalse(fault, parallelPayload(dir, target, total, {}) { first, last, _ ->
                 when {
                     fault == "weak" -> response(first, last, "W/\"v1\"")
@@ -171,7 +182,7 @@ class ParallelPayloadTest {
                     fault == "start" -> response(first, last, range = "bytes ${first + 1}-$last/$total")
                     fault == "end" -> response(first, last, range = "bytes $first-${last - 1}/$total")
                     fault == "total" -> response(first, last, range = "bytes $first-$last/${total + 1}")
-                    else -> response(first, last, limit = last - first + if (fault == "short") 0L else 2L)
+                    else -> response(first, last, limit = last - first + 2L)
                 }
             })
             assertFalse(dir.exists())
