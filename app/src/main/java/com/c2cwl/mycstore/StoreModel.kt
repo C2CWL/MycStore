@@ -71,6 +71,8 @@ class StoreModel(private val app: Application) : AndroidViewModel(app) {
         val saved = app.settings.edit {
             initialized = it[automatic] == null
             if (initialized) it[automatic] = initialAutomatic(it, used)
+            // Inherit the previous foreground choice once, then keep both switches independent.
+            if (it[refreshOnOpen] == null) it[refreshOnOpen] = refreshOnOpenEnabled(it)
         }
         schedule(app, saved, initialized)
         checkStep(app, "foreground", "migrate") { migrate(app, dao) }

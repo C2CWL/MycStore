@@ -16,12 +16,12 @@ import kotlinx.coroutines.withContext
 
 private val lastSuccessKey = longPreferencesKey("checks:last-success")
 private val lastAttemptKey = longPreferencesKey("checks:last-attempt")
-private const val FRESH_FOR = 60 * 60_000L
-private const val ATTEMPT_INTERVAL = 15 * 60_000L
+private const val FOREGROUND_INTERVAL = 2 * 60_000L
+private val foregroundLock = Mutex()
 
-internal fun shouldCheckOnForeground(automatic: Boolean, lastSuccess: Long, lastAttempt: Long, now: Long): Boolean {
-    fun stale(time: Long, interval: Long) = time <= 0 || time > now || now - time >= interval
-    return automatic && stale(lastSuccess, FRESH_FOR) && stale(lastAttempt, ATTEMPT_INTERVAL)
+internal fun shouldCheckOnForeground(enabled: Boolean, lastSuccess: Long, lastAttempt: Long, now: Long): Boolean {
+    fun stale(time: Long) = time <= 0 || time > now || now - time >= FOREGROUND_INTERVAL
+    return enabled && stale(lastSuccess) && stale(lastAttempt)
 }
 
 internal fun shouldNotify(before: Release?, after: Release, source: Source) =
@@ -40,13 +40,18 @@ internal suspend fun checkStep(context: Context, trigger: String, key: String, b
 }
 
 internal suspend fun foregroundChecks(context: Context) {
-    var due = false
-    context.settings.edit {
-        val time = now()
-        due = shouldCheckOnForeground(automaticEnabled(it), it[lastSuccessKey] ?: 0L, it[lastAttemptKey] ?: 0L, time)
-        if (due) it[lastAttemptKey] = time
+    if (!foregroundLock.tryLock()) return
+    try {
+        var due = false
+        context.settings.edit {
+            val time = now()
+            due = shouldCheckOnForeground(refreshOnOpenEnabled(it), it[lastSuccessKey] ?: 0L, it[lastAttemptKey] ?: 0L, time)
+            if (due) it[lastAttemptKey] = time
+        }
+        if (due) dispatchChecks(context, context.records().sources(), "foreground")
+    } finally {
+        foregroundLock.unlock()
     }
-    if (due) dispatchChecks(context, context.records().sources(), "foreground")
 }
 
 internal suspend fun dispatchChecks(context: Context, rows: List<Source>, trigger: String, all: Boolean = trigger != "manual") {
