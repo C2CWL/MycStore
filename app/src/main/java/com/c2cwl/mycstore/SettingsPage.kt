@@ -90,6 +90,12 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
                 p.t("按设定间隔联网检查订阅。", "Check subscriptions online at the selected interval."),
                 automaticEnabled(prefs)
             ) { model.setting(automatic, it) }
+            SettingsToggle(
+                p.t("进入时自动同步", "Sync on open"),
+                p.t("打开或回到 MycStore 时检查订阅更新，刚查过就跳过。关闭后仍可手动刷新，不影响定时检查。",
+                    "Check subscriptions when you open or return to MycStore unless a check just ran. Turning this off leaves manual and scheduled checks available."),
+                refreshOnOpenEnabled(prefs)
+            ) { model.setting(refreshOnOpen, it) }
             PrereleaseSettings(model, prefs)
             SettingsDivider()
             SettingChoice(11, p.t("检查间隔", "Check interval"),
@@ -98,8 +104,6 @@ fun SettingsPage(model: StoreModel, prefs: Preferences) {
                 model.setting(checkInterval, intervalHours[it])
             }
             SettingsContent {
-                Hint(p.t("回到应用时补查：打开或回到 MycStore 时，如果距上次成功检查超过约 1 小时，会自动再查一次。",
-                    "When automatic checks are on, opening or returning to MycStore checks again if the last success was over an hour ago."))
                 if (automaticEnabled(prefs) && !notifications && !dismissed) {
                     Column(Modifier.fillMaxWidth().panel(18, p.tint).padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {

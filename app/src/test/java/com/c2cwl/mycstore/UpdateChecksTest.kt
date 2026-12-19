@@ -1,5 +1,7 @@
 package com.c2cwl.mycstore
 
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.preferencesOf
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
@@ -23,13 +25,23 @@ class UpdateChecksTest {
         assertFalse(shouldNotify(empty, release, source.copy(ignored = "1")))
     }
 
-    @Test fun foregroundHonorsBothIntervalsAndSurvivesClockChanges() {
+    @Test fun syncOnOpenDefaultsOnAndRespectsPreviousOptOutAndExplicitChoices() {
+        assertTrue(refreshOnOpenEnabled(emptyPreferences()))
+        assertTrue(refreshOnOpenEnabled(preferencesOf(automatic to true)))
+        assertFalse(refreshOnOpenEnabled(preferencesOf(automatic to false)))
+        assertTrue(refreshOnOpenEnabled(preferencesOf(automatic to false, refreshOnOpen to true)))
+        assertFalse(refreshOnOpenEnabled(preferencesOf(automatic to true, refreshOnOpen to false)))
+    }
+
+    @Test fun foregroundSkipsRecentAttemptsOrSuccessesAndSurvivesClockChanges() {
         val time = 10_000_000L
         assertFalse(shouldCheckOnForeground(false, 0, 0, time))
         assertTrue(shouldCheckOnForeground(true, 0, 0, time))
-        assertFalse(shouldCheckOnForeground(true, time - 3599999, 0, time))
-        assertFalse(shouldCheckOnForeground(true, 0, time - 899999, time))
-        assertTrue(shouldCheckOnForeground(true, time - 3600000, time - 900000, time))
+        assertFalse(shouldCheckOnForeground(true, time - 119_999, 0, time))
+        assertFalse(shouldCheckOnForeground(true, 0, time - 119_999, time))
+        assertTrue(shouldCheckOnForeground(true, time - 120_000, time - 120_000, time))
+        assertFalse(shouldCheckOnForeground(true, time + 1, time - 1, time))
+        assertFalse(shouldCheckOnForeground(true, time - 1, time + 1, time))
         assertTrue(shouldCheckOnForeground(true, time + 1, time + 1, time))
     }
 

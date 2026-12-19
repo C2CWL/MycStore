@@ -15,6 +15,8 @@ internal fun initialAutomatic(prefs: Preferences, priorUse: Boolean) =
 // Until startup resolves the missing key, never assume consent on an upgrade.
 internal fun automaticEnabled(prefs: Preferences) = prefs[automatic] == true
 
+internal fun refreshOnOpenEnabled(prefs: Preferences) = prefs[refreshOnOpen] ?: prefs[automatic] ?: true
+
 internal const val SHOW_DETAIL = "com.c2cwl.mycstore.SHOW_DETAIL"
 internal fun detailTarget(action: String?, key: String?, available: Set<String>) =
     key?.takeIf { action == SHOW_DETAIL && it.isNotBlank() && it in available }
